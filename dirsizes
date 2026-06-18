@@ -1,0 +1,9 @@
+#!/bin/bash
+# Show the largest entries (including dotfiles) in a directory.
+# Usage: dirsizes [path] [count]
+#   path   directory to scan (default: current dir)
+#   count  how many entries to show (default: 20)
+# Works under sudo for dirs you can't fully read: sudo dirsizes /var
+dir="${1:-.}"
+count="${2:-20}"
+du -sh "$dir"/* "$dir"/.[!.]* 2>/dev/null | sort -rh | head -"$count"
