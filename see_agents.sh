@@ -3,13 +3,16 @@
 # this PC. Each agent gets a desk in a little development studio (monitor of
 # scrolling code, coffee, a cable from the server rack streaming data to it),
 # and a full-width line in the team roster underneath with its project, the
-# task it was given and what it is doing right now. Drawn pipes.sh-style with
-# cursor addressing and box-drawing characters; wants a UTF-8 terminal.
+# task it was given, what it is doing right now and how many tokens it has
+# used so far. When an agent exits it stays at its desk for a while as
+# "finished", so its final token count can be admired. Drawn pipes.sh-style
+# with cursor addressing and box-drawing characters; wants a UTF-8 terminal.
 #
-# Usage: see_agents.sh [-1] [-c] [-d delay]
+# Usage: see_agents.sh [-1] [-c] [-d delay] [-k secs]
 #   -1        draw a single frame and exit (plain-text roster when piped)
 #   -c        print this year's holiday calendar and exit
 #   -d delay  seconds between animation frames (default: 0.15)
+#   -k secs   keep finished agents in the studio this long (default: 600)
 #   q / Ctrl-C to quit
 #
 # On Bulgarian holidays and through their seasons (Christmas, Baba Marta,
@@ -19,20 +22,24 @@
 #
 # Claude Code sessions are read from ~/.claude/sessions/<pid>.json and their
 # transcripts in ~/.claude/projects/. Other agent CLIs (codex, aider, gemini,
-# opencode, goose) are picked up from the process list with less detail.
+# opencode, goose) are picked up from the process list with less detail
+# (and no token counts). Token counts include Claude's subagents; "cache" is
+# prompt cache reads and writes, which is most of what a long session reads.
 # Needs: bash 4+, jq, Linux /proc.
 
 once=0 calendar=0
-delay=0.15
-while getopts "1cd:h" opt; do
+delay=0.15 linger=600
+while getopts "1cd:k:h" opt; do
     case $opt in
         1) once=1 ;;
         c) calendar=1 ;;
         d) delay=$OPTARG ;;
-        *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        k) linger=$OPTARG ;;
+        *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     esac
 done
 command -v jq >/dev/null || { echo "see_agents.sh: needs jq" >&2; exit 1; }
+[[ $linger =~ ^[0-9]+$ ]] || { echo "see_agents.sh: -k wants whole seconds" >&2; exit 1; }
 [[ -z ${SEE_AGENTS_DATE:-} || $SEE_AGENTS_DATE =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]] \
     || { echo "see_agents.sh: SEE_AGENTS_DATE wants YYYY-MM-DD" >&2; exit 1; }
 
@@ -47,12 +54,26 @@ REFRESH_EVERY=20     # re-scan agents every N frames
 # One line of text: collapse whitespace.
 flat() { tr '\n\t' '  ' | tr -s ' ' | sed 's/^ //'; }
 
+# fmt_age SECONDS: 1d02h, 3h05m or 4m09s in REPLY.
 fmt_age() {
     local s=$1
-    if ((s >= 86400)); then printf '%dd%02dh' $((s/86400)) $((s%86400/3600))
-    elif ((s >= 3600)); then printf '%dh%02dm' $((s/3600)) $((s%3600/60))
-    else printf '%dm%02ds' $((s/60)) $((s%60)); fi
+    if ((s >= 86400)); then printf -v REPLY '%dd%02dh' $((s/86400)) $((s%86400/3600))
+    elif ((s >= 3600)); then printf -v REPLY '%dh%02dm' $((s/3600)) $((s%3600/60))
+    else printf -v REPLY '%dm%02ds' $((s/60)) $((s%60)); fi
 }
+
+# fmt_tok N: a token count as 950, 12.3k, 456k, 7.8M or 1.2G in REPLY.
+fmt_tok() {
+    local n=$1
+    if ((n >= 1000000000)); then printf -v REPLY '%d.%dG' $((n / 1000000000)) $((n % 1000000000 / 100000000))
+    elif ((n >= 1000000)); then printf -v REPLY '%d.%dM' $((n / 1000000)) $((n % 1000000 / 100000))
+    elif ((n >= 10000)); then printf -v REPLY '%dk' $((n / 1000))
+    elif ((n >= 1000)); then printf -v REPLY '%d.%dk' $((n / 1000)) $((n % 1000 / 100))
+    else REPLY=$n; fi
+}
+
+# tok_total "IN CACHE_WRITE CACHE_READ OUT": all of it, in REPLY.
+tok_total() { local a b c d; read -r a b c d <<<"$1"; REPLY=$((a + b + c + d)); }
 
 proc_age() { ps -o etimes= -p "$1" 2>/dev/null | tr -d ' '; }
 
@@ -85,9 +106,47 @@ transcript_now() {
         | tail -n 1
 }
 
-# Fills the parallel arrays A_NAME A_KIND A_STATUS A_PROJ A_AGE A_TASK A_NOW.
+# Token use in a Claude transcript, read incrementally: TK_DONE[file] is how
+# many complete lines have been counted, TK_SUM[file] the running
+# "IN CACHE_WRITE CACHE_READ OUT LAST_ID". A message is logged once per
+# content block, each time with the same usage, so repeats of an id are
+# skipped.
+declare -A TK_DONE=() TK_SUM=()
+tok_file() {
+    local f=$1 total done=${TK_DONE[$1]:-0} sum=${TK_SUM[$1]:-0 0 0 0 -}
+    total=$(wc -l <"$f" 2>/dev/null) || return
+    ((total < done)) && done=0 sum="0 0 0 0 -"   # the file was rewritten
+    ((total > done)) || return
+    TK_SUM[$f]=$(tail -n +$((done + 1)) "$f" | head -n $((total - done)) \
+        | grep -aF '"usage"' \
+        | jq -r 'select(.type == "assistant" and .message.usage) | .message
+                 | [.id // "-", .usage.input_tokens // 0, .usage.cache_creation_input_tokens // 0,
+                    .usage.cache_read_input_tokens // 0, .usage.output_tokens // 0] | @tsv' 2>/dev/null \
+        | awk -v s="$sum" 'BEGIN { split(s, a, " "); i = a[1]; c = a[2]; r = a[3]; o = a[4]; last = a[5] }
+                           $1 != last { i += $2; c += $3; r += $4; o += $5 }
+                           { last = $1 }
+                           END { printf "%.0f %.0f %.0f %.0f %s\n", i, c, r, o, last }')
+    TK_DONE[$f]=$total
+}
+
+# transcript_tokens FILE: "IN CACHE_WRITE CACHE_READ OUT" of a session and its
+# subagents, in REPLY.
+transcript_tokens() {
+    local f a b c d i=0 w=0 r=0 o=0
+    for f in "$1" "${1%.jsonl}"/subagents/*.jsonl; do
+        [[ -f $f ]] || continue
+        tok_file "$f"
+        read -r a b c d _ <<<"${TK_SUM[$f]}"
+        ((i += a, w += b, r += c, o += d))
+    done
+    REPLY="$i $w $r $o"
+}
+
+# Fills the parallel arrays A_NAME A_KIND A_STATUS A_PROJ A_AGE A_TASK A_NOW
+# A_TOK (token counts, empty when unknown) and A_END (when a finished agent
+# stopped), via settle_agents.
 scan_agents() {
-    A_NAME=() A_KIND=() A_STATUS=() A_PROJ=() A_AGE=() A_TASK=() A_NOW=()
+    A_KEY=() A_NAME=() A_KIND=() A_STATUS=() A_PROJ=() A_AGE=() A_TASK=() A_NOW=() A_TOK=() A_TF=()
     local f pid info sid cwd name status age tf seen=" "
 
     for f in "$CLAUDE_DIR"/sessions/*.json; do
@@ -100,13 +159,16 @@ scan_agents() {
         tf="$CLAUDE_DIR/projects/${cwd//[^a-zA-Z0-9]/-}/$sid.jsonl"
         [[ -f $tf ]] || tf=$(ls "$CLAUDE_DIR"/projects/*/"$sid".jsonl 2>/dev/null | head -n 1)
         age=$(proc_age "$pid")
+        A_KEY+=("claude:$pid:$sid")
         A_NAME+=("${name:-claude-$pid}")
         A_KIND+=("claude")
         A_STATUS+=("$status")
         A_PROJ+=("${cwd/#$HOME/\~}")
-        A_AGE+=("$(fmt_age "${age:-0}")")
+        fmt_age "${age:-0}"; A_AGE+=("$REPLY")
         A_TASK+=("$( [[ -n $tf ]] && transcript_task "$tf")")
         A_NOW+=("$( [[ -n $tf ]] && transcript_now "$tf")")
+        REPLY=""; [[ -n $tf ]] && transcript_tokens "$tf"; A_TOK+=("$REPLY")
+        A_TF+=("$tf")
         seen+="$pid "
     done
 
@@ -115,14 +177,60 @@ scan_agents() {
     while read -r pid comm args; do
         [[ $seen == *" $pid "* ]] && continue
         cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+        A_KEY+=("$comm:$pid")
         A_NAME+=("$comm-$pid")
         A_KIND+=("$comm")
         A_STATUS+=("busy")
         A_PROJ+=("${cwd/#$HOME/\~}")
-        A_AGE+=("$(fmt_age "$(proc_age "$pid")")")
+        age=$(proc_age "$pid"); fmt_age "${age:-0}"; A_AGE+=("$REPLY")
         A_TASK+=("$(printf '%s' "$args" | flat)")
         A_NOW+=("")
+        A_TOK+=("")
+        A_TF+=("")
     done < <(ps -eo pid=,comm=,args= | awk '$2 ~ /^(codex|aider|gemini|opencode|goose)$/ { $3=""; print }')
+    settle_agents
+}
+
+# Everyone keeps their desk: ORDER is the agents in order of arrival, REC
+# their last scanned details. An agent that is gone stays on as "finished"
+# for $linger seconds from GONE_AT, with a last look at its transcript.
+declare -A REC=() GONE_AT=()
+ORDER=() US=$'\x1f'
+settle_agents() {
+    local i key now name kind st proj age task doing tok tf keep=()
+    local -A cur=()
+    printf -v now '%(%s)T' -1
+    for ((i = 0; i < ${#A_KEY[@]}; i++)); do
+        key=${A_KEY[i]} cur[$key]=1
+        REC[$key]=${A_NAME[i]}$US${A_KIND[i]}$US${A_STATUS[i]}$US${A_PROJ[i]}$US${A_AGE[i]}$US${A_TASK[i]}$US${A_NOW[i]}$US${A_TOK[i]}$US${A_TF[i]}
+        unset 'GONE_AT[$key]'
+        [[ " ${ORDER[*]} " == *" $key "* ]] || ORDER+=("$key")
+    done
+    A_KEY=() A_NAME=() A_KIND=() A_STATUS=() A_PROJ=() A_AGE=() A_TASK=() A_NOW=() A_TOK=() A_TF=() A_END=()
+    for key in "${ORDER[@]}"; do
+        IFS=$US read -r name kind st proj age task doing tok tf <<<"${REC[$key]}"
+        if [[ -z ${cur[$key]} ]]; then
+            if [[ -z ${GONE_AT[$key]} ]]; then
+                GONE_AT[$key]=$now
+                if [[ $tf ]]; then
+                    transcript_tokens "$tf"; tok=$REPLY
+                    REPLY=$(transcript_now "$tf"); doing=${REPLY:-$doing}
+                    REC[$key]=$name$US$kind$US$st$US$proj$US$age$US$task$US$doing$US$tok$US$tf
+                fi
+            fi
+            if ((now - GONE_AT[$key] >= linger)); then
+                unset 'REC[$key]' 'GONE_AT[$key]'
+                for i in "$tf" "${tf%.jsonl}"/subagents/*.jsonl; do unset 'TK_DONE[$i]' 'TK_SUM[$i]'; done
+                continue
+            fi
+            st=finished
+        fi
+        keep+=("$key")
+        A_KEY+=("$key") A_NAME+=("$name") A_KIND+=("$kind") A_STATUS+=("$st") A_PROJ+=("$proj")
+        A_AGE+=("$age") A_TASK+=("$task") A_NOW+=("$doing") A_TOK+=("$tok") A_TF+=("$tf")
+        A_END+=("${GONE_AT[$key]:-}")
+    done
+    ORDER=("${keep[@]}")
 }
 
 # ------------------------------------------------------------- drawing ----
@@ -144,6 +252,7 @@ C_DESK=$(fg 137 3)     C_FLOOR=$(fg 94 3)   C_RACK=$(fg 245 7) C_CAT=$(fg 180 3)
 C_STEAM=$DIM$(fg 250 7) C_MUG=$(fg 255 7)   C_CLOCK=$(fg 230 7)
 C_PROJ=$(fg 176 5)     C_NOW=$(fg 152 6)
 C_BUSY=$(fg 82 2)      C_IDLE=$(fg 221 3)   C_ALERT=$(fg 203 1)
+C_DONE=$(fg 81 6)      C_TOK=$(fg 223 3)
 LED_ON=$(fg 46 2)      LED_AMB=$(fg 214 3)  LED_OFF=$DIM$(fg 238 7)
 AGC=("$(fg 39 4)" "$(fg 205 5)" "$(fg 214 3)" "$(fg 120 2)" "$(fg 141 5)" "$(fg 51 6)" "$(fg 203 1)" "$(fg 227 3)")
 CODE_C=("$(fg 75 4)" "$(fg 176 5)" "$(fg 114 2)" "$(fg 180 3)" "$(fg 245 7)")
@@ -694,15 +803,20 @@ draw_weather() {
 }
 
 status_colour() {
-    case $1 in busy) REPLY=$C_BUSY ;; idle) REPLY=$C_IDLE ;; *) REPLY=$C_ALERT ;; esac
+    case $1 in busy) REPLY=$C_BUSY ;; idle) REPLY=$C_IDLE ;; finished) REPLY=$C_DONE ;; *) REPLY=$C_ALERT ;; esac
 }
 
 draw_title() {
-    local n=${#A_NAME[@]} busy=0 i now right
-    for ((i = 0; i < n; i++)); do [[ ${A_STATUS[i]} == idle ]] || ((busy++)); done
+    local n=${#A_NAME[@]} busy=0 idle=0 done=0 tok=0 i now right
+    for ((i = 0; i < n; i++)); do
+        case ${A_STATUS[i]} in idle) ((idle++)) ;; finished) ((done++)) ;; *) ((busy++)) ;; esac
+        [[ ${A_TOK[i]} ]] && { tok_total "${A_TOK[i]}"; ((tok += REPLY)); }
+    done
     printf -v now '%(%H:%M:%S)T' -1
     right="$now   q quit "
-    fit "▚ THE AGENT STUDIO   $n agent(s) · $busy busy · $((n - busy)) idle${GREETING:+   * $GREETING *}" $((W - ${#right} - 3))
+    ((done)) && done=" · $done finished" || done=""
+    ((tok)) && { fmt_tok "$tok"; tok=" · $REPLY tokens"; } || tok=""
+    fit "▚ THE AGENT STUDIO   $n agent(s) · $busy busy · $idle idle$done$tok${GREETING:+   * $GREETING *}" $((W - ${#right} - 3))
     put 1 1 "$C_BAR" " $REPLY  $right"
 }
 
@@ -742,7 +856,11 @@ draw_board() {
         for y in 4 5 6; do put $y $KAN_X "$C_FRAME" "│            │            │"; done
         put 7 $KAN_X "$C_FRAME" "└────────────┴────────────┘"
         for ((i = 0; i < ${#A_NAME[@]}; i++)); do
-            if [[ ${A_STATUS[i]} == idle ]]; then col=1 slot=$((idle++)); else col=0 slot=$((doing++)); fi
+            case ${A_STATUS[i]} in
+                finished) continue ;;
+                idle) col=1 slot=$((idle++)) ;;
+                *) col=0 slot=$((doing++)) ;;
+            esac
             ((slot < 9)) || continue
             printf -v lbl '%2d ' $((i + 1))
             put $((4 + slot / 3)) $((KAN_X + 2 + col * 13 + slot % 3 * 4)) "${AGC[i % 8]}$REV" "$lbl"
@@ -822,7 +940,7 @@ bubble() {
 #     │  ━ ▌      │  / \ ~
 #     └────┬┬─────┘ ╤═╤ [_]      stool, coffee
 #    ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀      desk
-#     ┃                  ┃
+#     ┃    12.3M tok     ┃      tokens used so far
 #     2  name
 draw_desk() {
     local i=$1 t=$2 x=${DX[i]} y=${DY[i]} st=${A_STATUS[i]} sc k rv bx by
@@ -839,6 +957,11 @@ draw_desk() {
     put $((y + 6)) $((x + 2)) "$C_DESK" "┃"; put $((y + 6)) $((x + 21)) "$C_DESK" "┃"
     printf -v k '%2d ' $((i + 1)); put $((y + 7)) $((x + 1)) "${AGC[i % 8]}$REV" "$k"
     fit "${A_NAME[i]}" 18; put $((y + 7)) $((x + 5)) "$BLD$sc" "$REPLY"
+    if [[ ${A_TOK[i]} ]]; then
+        tok_total "${A_TOK[i]}"; fmt_tok "$REPLY"; k="$REPLY tok"
+        printf -v k '%*s%s' $(((18 - ${#k}) / 2)) '' "$k"; fit "$k" 18
+        put $((y + 6)) $((x + 3)) "$C_TOK" "$REPLY"
+    fi
 
     case $st in
     busy)
@@ -865,6 +988,18 @@ draw_desk() {
         bubble $y $x "$DIM$C_IDLE" "$k"
         put $((y + 1)) $((x + 16)) "$sc" "(-_-)"
         put $((y + 2)) $((x + 15)) "$sc" " /|\\"
+        put $((y + 3)) $((x + 21)) "" "  "
+        ;;
+    finished)
+        # done and gone: the caption on the screen, a little song, arms up
+        put $((y + 1)) $((x + 3)) "$C_SCREEN" "           "
+        put $((y + 2)) $((x + 3)) "$C_SCREEN$BLD$C_DONE" " FINISHED  "
+        fit "✓ ${A_AGE[i]}" 9; put $((y + 3)) $((x + 3)) "$C_SCREEN$C_DONE" " $REPLY "
+        case $((t / 3 % 3)) in 0) k='♪   ' ;; 1) k=' ♫  ' ;; *) k='  ♪ ' ;; esac
+        bubble $y $x "$C_DONE" "$k"
+        put $((y + 1)) $((x + 16)) "$sc" "(^_^)"
+        if ((t / 4 % 2)); then k=' \|/'; else k=' /|\'; fi
+        put $((y + 2)) $((x + 15)) "$sc" "$k"
         put $((y + 3)) $((x + 21)) "" "  "
         ;;
     *)
@@ -901,18 +1036,24 @@ draw_floor() {
 # Full-width roster: who is who, and what they are up to. Three lines per
 # agent if they all fit, otherwise one line each with just the latest action.
 draw_roster() {
-    local n=${#A_NAME[@]} i y=$ROSTER_Y room per=3 shown st sc num age line rest
+    local n=${#A_NAME[@]} i y=$ROSTER_Y room per=3 shown st sc num age line rest mark tok o now
     room=$((H - ROSTER_Y + 1))
     ((room < 3 * n)) && per=1
     shown=$((room / per)); ((shown > n)) && shown=$n
     ((shown < n && shown > 0)) && ((shown--))  # leave a line for "+N more"
+    printf -v now '%(%s)T' -1
     for ((i = 0; i < shown; i++)); do
-        st=${A_STATUS[i]} age=${A_AGE[i]}
+        st=${A_STATUS[i]} age=${A_AGE[i]} mark="●" tok=""
         status_colour "$st"; sc=$REPLY
+        if [[ $st == finished ]]; then fmt_age $((now - A_END[i])); st="finished $REPLY ago" mark="✓" age="ran $age"; fi
+        if [[ ${A_TOK[i]} ]]; then
+            tok_total "${A_TOK[i]}"; fmt_tok "$REPLY"; tok="$REPLY tok"
+            ((per > 1)) && { read -r _ _ _ o <<<"${A_TOK[i]}"; fmt_tok "$o"; tok+=" ($REPLY out)"; }
+        fi
         printf -v num '%2d ' $((i + 1))
         fit "${A_NAME[i]}" $(( ${#A_NAME[i]} < 32 ? ${#A_NAME[i]} : 32 )); line=$REPLY
-        rest=$((W - 2 - ${#num} - 1 - ${#line} - 2 - (${#st} + 2) - 2 - ${#age} - 2))
-        line="${AGC[i % 8]}$REV$num$RST $BLD$sc$line$RST  $sc● $st$RST  $DIM$age$RST  "
+        rest="$num $line  $mark $st  $age  ${tok:+$tok  }"; rest=$((W - 2 - ${#rest}))
+        line="${AGC[i % 8]}$REV$num$RST $BLD$sc$line$RST  $sc$mark $st$RST  $DIM$age$RST  ${tok:+$C_TOK$tok$RST  }"
         if ((per == 1)); then
             fit "${A_NOW[i]:--}" "$rest"; putrow $y 2 "" "$line$C_NOW$REPLY"
         else
@@ -943,11 +1084,16 @@ frame() {
 
 # Plain text for -1 when stdout is not a terminal.
 print_plain() {
-    local i
+    local i a b c d all
     ((${#A_NAME[@]})) || { echo "No agents running."; return; }
     for ((i = 0; i < ${#A_NAME[@]}; i++)); do
         printf '%s [%s] %s  %s\n  task: %s\n  now:  %s\n' "${A_NAME[i]}" "${A_STATUS[i]}" \
             "${A_AGE[i]}" "${A_PROJ[i]}" "${A_TASK[i]:-?}" "${A_NOW[i]:--}"
+        [[ ${A_TOK[i]} ]] || continue
+        read -r a b c d <<<"${A_TOK[i]}"
+        tok_total "${A_TOK[i]}"; fmt_tok "$REPLY"; all=$REPLY
+        fmt_tok "$a"; a=$REPLY; fmt_tok $((b + c)); b=$REPLY; fmt_tok "$d"
+        printf '  tokens: %s (in %s, cache %s, out %s)\n' "$all" "$a" "$b" "$REPLY"
     done
 }
 
