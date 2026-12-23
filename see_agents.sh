@@ -6,29 +6,35 @@
 # task it was given and what it is doing right now. Drawn pipes.sh-style with
 # cursor addressing and box-drawing characters; wants a UTF-8 terminal.
 #
-# Usage: see_agents.sh [-1] [-d delay]
+# Usage: see_agents.sh [-1] [-c] [-d delay]
 #   -1        draw a single frame and exit (plain-text roster when piped)
+#   -c        print this year's holiday calendar and exit
 #   -d delay  seconds between animation frames (default: 0.15)
 #   q / Ctrl-C to quit
 #
-# From 1 December to 6 January the studio is decorated for Christmas (snow,
-# fairy lights, a tree and Santa hats); SEE_AGENTS_XMAS=1/0 forces it on/off.
+# On Bulgarian holidays and through their seasons (Christmas, Baba Marta,
+# Holy Week and Easter by the Orthodox calendar, ...) the studio is decorated
+# for the day; the list of dates is HOLIDAYS below. SEE_AGENTS_HOLIDAY=<theme>
+# or =none forces a theme, SEE_AGENTS_DATE=YYYY-MM-DD pretends it is that day.
 #
 # Claude Code sessions are read from ~/.claude/sessions/<pid>.json and their
 # transcripts in ~/.claude/projects/. Other agent CLIs (codex, aider, gemini,
 # opencode, goose) are picked up from the process list with less detail.
 # Needs: bash 4+, jq, Linux /proc.
 
-once=0
+once=0 calendar=0
 delay=0.15
-while getopts "1d:h" opt; do
+while getopts "1cd:h" opt; do
     case $opt in
         1) once=1 ;;
+        c) calendar=1 ;;
         d) delay=$OPTARG ;;
-        *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     esac
 done
 command -v jq >/dev/null || { echo "see_agents.sh: needs jq" >&2; exit 1; }
+[[ -z ${SEE_AGENTS_DATE:-} || $SEE_AGENTS_DATE =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]] \
+    || { echo "see_agents.sh: SEE_AGENTS_DATE wants YYYY-MM-DD" >&2; exit 1; }
 
 # ${#s} must count characters, not bytes, for the box-drawing art to line up.
 [[ ${LC_ALL:-${LC_CTYPE:-$LANG}} == *[Uu][Tt][Ff]* ]] || export LC_ALL=C.UTF-8
@@ -142,10 +148,16 @@ LED_ON=$(fg 46 2)      LED_AMB=$(fg 214 3)  LED_OFF=$DIM$(fg 238 7)
 AGC=("$(fg 39 4)" "$(fg 205 5)" "$(fg 214 3)" "$(fg 120 2)" "$(fg 141 5)" "$(fg 51 6)" "$(fg 203 1)" "$(fg 227 3)")
 CODE_C=("$(fg 75 4)" "$(fg 176 5)" "$(fg 114 2)" "$(fg 180 3)" "$(fg 245 7)")
 SYNC_ON=$'\e[?2026h' SYNC_OFF=$'\e[?2026l'   # synchronized output, where supported
-C_TITLE_XMAS=$BLD$(bg 124 1)$(fg 231 7)
-C_SNOW=$(fg 231 7)     C_TREE=$(fg 28 2)    C_TRUNK=$(fg 94 3) C_STAR=$BLD$(fg 226 3)
-C_HAT=$(fg 196 1)      C_POM=$(fg 231 7)    C_TREE_BG=$(bg 28 2)
-BULB=("$(fg 196 1)" "$(fg 226 3)" "$(fg 39 4)" "$(fg 201 5)" "$(fg 46 2)")
+# Holiday decorations are painted from art plus a mask of these letters.
+declare -A PAL=(
+    [w]=$(fg 231 7) [s]=$(fg 250 7) [d]=$(fg 240 7) [e]=$(fg 223 3)
+    [r]=$(fg 196 1) [R]=$(fg 124 1) [P]=$(fg 205 5) [p]=$(fg 91 5)
+    [y]=$BLD$(fg 226 3) [o]=$(fg 214 3) [b]=$(fg 94 3)
+    [g]=$(fg 28 2) [G]=$(fg 46 2) [B]=$(fg 39 4) [n]=$(fg 25 4)
+)
+C_TREE_BG=$(bg 28 2)
+FLAME=("$(fg 226 3)" "$(fg 214 3)" "$(fg 208 1)")
+ABC=АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЬЮЯ
 
 # Screen geometry (rows/columns, 1-based like the cursor).
 RACK_X=2             # server rack: columns RACK_X .. RACK_X+5
@@ -294,59 +306,390 @@ layout() {
     night=$((10#$hour < 7 || 10#$hour >= 19))
     [[ $W.$night == "$SKY_KEY" ]] || { gen_sky "$W" "$night"; SKY_KEY=$W.$night; }
 
-    # Christmas: 1 December to 6 January. The tree goes in the first free desk
-    # slot, or in the gap right of the desks if it is wide enough.
-    local md
-    printf -v md '%(%m%d)T' -1
-    case ${SEE_AGENTS_XMAS:-} in
-        1) XMAS=1 ;; 0) XMAS=0 ;;
-        *) XMAS=$((10#$md >= 1201 || 10#$md <= 106)) ;;
-    esac
-    TREE_X=0 XMAS_MSG="" C_BAR=$C_TITLE
-    if ((XMAS)); then
-        C_BAR=$C_TITLE_XMAS XMAS_MSG="   * Merry Christmas! *"
-        ((10#$md >= 1231 || 10#$md <= 106)) && XMAS_MSG="   * Happy New Year! *"
-        if ((n == 0)); then TREE_X=$((DESK_X0 + 42))
-        elif ((n < PER_ROW)); then TREE_X=$((DESK_X0 + n * DESK_W + 6))
-        else TREE_X=$((DESK_X0 + PER_ROW * DESK_W + 1)); fi
-        ((TREE_X + 9 <= W)) || TREE_X=0
+    # Holiday decorations, re-picked when the date changes. The centrepiece
+    # goes in the first free desk slot, or in the gap right of the desks if
+    # it is wide enough.
+    local ymd
+    if [[ ${SEE_AGENTS_DATE:-} ]]; then ymd=${SEE_AGENTS_DATE//-/ }
+    else printf -v ymd '%(%Y %m %d)T' -1; fi
+    [[ $ymd == "$HOLIDAY_KEY" ]] || { holiday $ymd; HOLIDAY_KEY=$ymd; }
+    PROP_X=0
+    if ((${#PROP[@]})); then
+        if ((n == 0)); then PROP_X=$((DESK_X0 + 42))
+        elif ((n < PER_ROW)); then PROP_X=$((DESK_X0 + n * DESK_W + 6))
+        else PROP_X=$((DESK_X0 + PER_ROW * DESK_W + 1)); fi
+        ((PROP_X + 9 <= W)) || PROP_X=0
     fi
 }
 
-# The Christmas tree, 9 wide and 6 tall, standing on the first row of desks.
-# 'o' marks a bauble; the baubles twinkle through the bulb colours.
-TREE=("    *    " "   ▟█▙   " "  ▟█o█▙  " " ▟o███o▙ " "▟██o█o██▙" " ▆▆ █ ▆▆ ")
-draw_tree() {
-    local t=$1 r c ch s k=0 y=$((DESK_Y0 + 1))
-    ((TREE_X)) || return
-    put $y $((TREE_X + 4)) "$C_STAR" "*"
-    for ((r = 1; r < 5; r++)); do
-        s=""
-        for ((c = 0; c < 9; c++)); do
-            ch=${TREE[r]:c:1}
-            case $ch in
-                o) s+=$C_TREE_BG$BLD${BULB[(k++ + t / 4) % ${#BULB[@]}]}"●"$RST ;;
-                ' ') s+=$RST" " ;;
-                *) s+=$RST$C_TREE$ch ;;
-            esac
-        done
-        put $((y + r)) "$TREE_X" "" "$s"
-    done
-    put $((y + 5)) $((TREE_X + 1)) "${BULB[0]}" "▆▆"
-    put $((y + 5)) $((TREE_X + 4)) "$C_TRUNK" "█"
-    put $((y + 5)) $((TREE_X + 6)) "${BULB[2]}" "▆▆"
+# ------------------------------------------------------------ holidays ----
+#
+# The holiday calendar: first day, last day, theme, greeting. Days are MMDD,
+# or E-N / E+N days from Orthodox Easter (see easter_doy); a range may wrap
+# round the new year. The first matching line wins, so single days go above
+# the seasons they fall in. What the themes look like is in set_theme.
+#
+#  Christmas season: Ignazhden (20 Dec) opens it, the first guest of the day
+#   (polaznik) brings the year's luck; Badni vecher (24 Dec) is an odd
+#   number of meatless dishes and the pita with a coin baked in; then the
+#   koledari sing for Christmas. New Year is survakane: children tap backs
+#   with the survachka, a cornel branch hung with popcorn, dried fruit, red
+#   thread and coins. Yordanovden (6 Jan) a cross is thrown into an icy
+#   river and men dance a horo in the water after it; Ivanovden follows.
+#  Trifon Zarezan (1 Feb, and 14 Feb by the old style): vines are pruned and
+#   sprinkled with wine, the "vine king" wears a wreath of vine.
+#  Kukeri: men in goat-fur costumes, horned masks and heavy bells chase off
+#   evil before Lent; on Sirni zagovezni (7 weeks before Easter) bonfires
+#   are jumped and everyone asks forgiveness.
+#  Baba Marta (March): red and white martenitsi (Pizho and Penda) are worn
+#   until you see the first stork or swallow, then tied to a blossoming tree.
+#  3 March, 6 and 22 September: Liberation, Unification and Independence
+#   Day; the white-green-red flag.
+#  Easter by the Orthodox (Julian) date: Lazarovden girls (lazarki) in flower
+#   wreaths sing for health; Tsvetnitsa brings willow branches; through
+#   Holy Week candles; on Holy Thursday the eggs are dyed and the first is
+#   red; Good Friday people pass under the table holding the shroud; at the
+#   midnight of Holy Saturday the candles are lit; at Easter eggs are tapped
+#   to "Hristos voskrese!" - "Voistina voskrese!", for the Bright Week.
+#  Gergyovden (6 May): St George, the lamb, green wreaths and swings.
+#  24 May: the Cyrillic alphabet, flowers for the teachers.
+#  Enyovden (24 Jun): herbs are picked at sunrise and woven into a wreath.
+#  1 November: the National Awakeners, books and learning.
+HOLIDAYS='
+1220 1220 xmas      Игнажден: първият гост носи късмет
+1224 1224 xmas      Бъдни вечер. Христос се ражда!
+1225 1227 xmas      Весела Коледа! Христос се роди!
+1231 0102 newyear   Честита Нова година! Сурва, сурва година!
+0106 0106 jordan    Честит Йордановден!
+0107 0107 jordan    Честит Ивановден!
+1201 0105 xmas      Весели празници!
+0201 0201 trifon    Честит Трифон Зарезан! Наздраве!
+0214 0214 trifon    Трифон Зарезан по стар стил. Наздраве!
+0301 0301 marta     Честита Баба Марта!
+0303 0303 flag      Честит 3 март! Ден на Освобождението
+E-49 E-49 kukeri    Сирни заговезни. Прости ми! Простено да ти е!
+E-55 E-50 kukeri    Кукерите гонят злото
+E-8  E-8  lazar     Лазаровден. Лазарки пеят за здраве
+E-7  E-7  palm      Честита Цветница!
+E-6  E-6  holyweek  Велики понеделник. Страстна седмица
+E-5  E-5  holyweek  Велики вторник. Страстна седмица
+E-4  E-4  holyweek  Велика сряда. Страстна седмица
+E-3  E-3  eggs      Велики четвъртък: първото яйце е червено
+E-2  E-2  petak     Разпети петък
+E-1  E-1  sabota    Велика събота: в полунощ палим свещите
+E+0  E+1  easter    Христос воскресе! Воистина воскресе!
+0506 0506 lamb      Честит Гергьовден!
+E+2  E+6  easter    Светла седмица. Христос воскресе!
+0302 0331 marta     Носете мартеничките до първия щъркел
+0524 0524 abc       Честит 24 май! Ден на българската азбука
+0624 0624 enyo      Честит Еньовден! Днес билките лекуват
+0906 0906 flag      Честит 6 септември! Ден на Съединението
+0922 0922 flag      Честит 22 септември! Ден на Независимостта
+1101 1101 buditeli  Ден на народните будители
+'
+
+# doy Y M D: day of the year.
+doy() {
+    local m=$((10#$2)) d=$((10#$3)) cum=(0 31 59 90 120 151 181 212 243 273 304 334)
+    REPLY=$((cum[m - 1] + d + (m > 2 && ($1 % 4 == 0 && $1 % 100 != 0 || $1 % 400 == 0))))
 }
 
-# Snow falling past the window, and fairy lights strung along its frame.
-draw_snow() {
-    local t=$1 x y iw=$((WIN_X1 - WIN_X0 - 1)) k=0 flakes='*·'
-    for ((x = 1; x < iw; x += 3)); do
-        y=$(( (t / 3 + x * 7 % 11) % 5 ))
-        ((y < 3)) || continue
-        put $((4 + y)) $((WIN_X0 + x + (t / 6 + x) % 2)) "$SKY_BG$C_SNOW" "${flakes:x % 2:1}"
+# md_of DOY: back to DD.MM in YEAR.
+md_of() {
+    local d=$1 m=12 cum=(0 31 59 90 120 151 181 212 243 273 304 334) leap
+    leap=$((YEAR % 4 == 0 && YEAR % 100 != 0 || YEAR % 400 == 0))
+    while ((m > 1 && d <= cum[m - 1] + (m > 2 && leap))); do ((m--)); done
+    printf -v REPLY '%02d.%02d' $((d - cum[m - 1] - (m > 2 && leap))) $m
+}
+
+# Orthodox Easter of year Y as a day of the (Gregorian) year: Meeus' Julian
+# algorithm, plus the 13 days the Julian calendar lags behind (1900-2099).
+easter_doy() {
+    local y=$1 a b c d e
+    a=$((y % 4)) b=$((y % 7)) c=$((y % 19))
+    d=$(((19 * c + 15) % 30)) e=$(((2 * a + 4 * b - d + 34) % 7))
+    doy "$y" $(((d + e + 114) / 31)) $(((d + e + 114) % 31 + 1))
+    ((REPLY += 13))
+}
+
+# spec_doy MMDD|E±N: a HOLIDAYS day as a day of YEAR.
+spec_doy() {
+    if [[ $1 == E* ]]; then REPLY=$((EASTER + ${1#E})); else doy "$YEAR" "${1:0:2}" "${1:2:2}"; fi
+}
+
+# holiday Y M D: pick the day's THEME and GREETING and dress the studio.
+holiday() {
+    local today from to theme greet a
+    YEAR=$1; easter_doy "$1"; EASTER=$REPLY
+    doy "$1" "$2" "$3"; today=$REPLY
+    THEME="" GREETING=""
+    while read -r from to theme greet; do
+        [[ $from ]] || continue
+        spec_doy "$from"; a=$REPLY; spec_doy "$to"
+        if ((a <= REPLY ? (today >= a && today <= REPLY) : (today >= a || today <= REPLY))); then
+            THEME=$theme GREETING=$greet; break
+        fi
+    done <<<"$HOLIDAYS"
+    case ${SEE_AGENTS_XMAS:-} in 1) SEE_AGENTS_HOLIDAY=xmas ;; 0) SEE_AGENTS_HOLIDAY=none ;; esac
+    # forced: the last (most general) greeting of that theme
+    if [[ ${SEE_AGENTS_HOLIDAY:-} && $SEE_AGENTS_HOLIDAY != "$THEME" ]]; then
+        THEME=$SEE_AGENTS_HOLIDAY GREETING=""
+        while read -r from to theme greet; do
+            [[ $theme == "$THEME" ]] && GREETING=$greet
+        done <<<"$HOLIDAYS"
+    fi
+    set_theme "$THEME"
+}
+
+# For -c: this year's calendar in date order, today's line marked.
+print_calendar() {
+    local ymd from to theme greet a b mark
+    if [[ ${SEE_AGENTS_DATE:-} ]]; then ymd=${SEE_AGENTS_DATE//-/ }
+    else printf -v ymd '%(%Y %m %d)T' -1; fi
+    holiday $ymd
+    md_of "$EASTER"; echo "Orthodox Easter $YEAR: $REPLY"
+    while read -r from to theme greet; do
+        [[ $from ]] || continue
+        spec_doy "$from"; a=$REPLY; spec_doy "$to"; b=$REPLY
+        mark=" "; [[ $theme == "$THEME" && $greet == "$GREETING" ]] && mark="*"
+        md_of "$a"; from=$REPLY; md_of "$b"
+        [[ $from == "$REPLY" ]] && REPLY="      " || REPLY="-$REPLY"
+        printf '%03d %s %s%s  %-9s %s\n' "$a" "$mark" "$from" "$REPLY" "$theme" "$greet"
+    done <<<"$HOLIDAYS" | sort -n | cut -c5-
+}
+
+# cols 256/8 ...: a list of foreground colours into COLS.
+cols() { local c; COLS=(); for c; do COLS+=("$(fg "${c%/*}" "${c#*/}")"); done; }
+
+# paint ART MASK T: colour ART by its MASK, one PAL letter per character.
+# Animated letters: t twinkles through TW (T: the same on the tree's green),
+# f flickers like a flame, L cycles through the alphabet. Counts in K.
+paint() {
+    local art=$1 mask=$2 t=$3 i c m col prev=- out=""
+    for ((i = 0; i < ${#art}; i++)); do
+        c=${art:i:1} m=${mask:i:1}
+        case $m in
+            ' ') col="" ;;
+            t) col=$BLD${TW[(K++ + t / 4) % ${#TW[@]}]} ;;
+            T) col=$C_TREE_BG$BLD${TW[(K++ + t / 4) % ${#TW[@]}]} ;;
+            f) col=$BLD${FLAME[(t / 2 + i) % 3]} ;;
+            L) c=${ABC:(K++ * 11 + t / 8) % ${#ABC}:1} col=${PAL[R]} ;;
+            *) col=${PAL[$m]} ;;
+        esac
+        [[ $col == "$prev" ]] || { out+=$RST$col; prev=$col; }
+        out+=$c
     done
+    REPLY=$out
+}
+
+# set_theme NAME: how the studio is dressed for a holiday.
+#   C_BAR     title bar colour
+#   PROP      the centrepiece, 6 rows of 9 (12 rows: two frames that
+#             alternate), coloured by PROP_MASK; TW are its twinkle colours
+#   GAR       colours of the string of lights over the window, GAR_CH the
+#             characters on it
+#   WX        what goes past the window: fall, rise, birds or fireworks, in
+#             WX_CH and WX_COL
+#   hat       worn by the developers (4 wide), coloured by hmask
+#   MUG       on the desk, in MUG_C
+set_theme() {
+    local hat="" hmask=""
+    C_BAR=$C_TITLE TW=() GAR=() GAR_CH="•" WX="" WX_CH="*·" WX_COL=() PROP=() PROP_MASK=()
+    HAT_S="" MUG="[_]" MUG_C=$C_MUG
+    case $1 in
+    xmas)
+        C_BAR=$BLD$(bg 124 1)$(fg 231 7)
+        cols 196/1 226/3 39/4 201/5 46/2; TW=("${COLS[@]}") GAR=("${COLS[@]}")
+        WX=fall; cols 231/7; WX_COL=("${COLS[@]}")
+        hat="▄█▄●" hmask="rrrw"
+        PROP=("    *    " "   ▟█▙   " "  ▟█●█▙  " " ▟●███●▙ " "▟██●█●██▙" " ▆▆ █ ▆▆ ")
+        PROP_MASK=("    y    " "   ggg   " "  ggTgg  " " gTgggTg " "gggTgTggg" " rr b BB ")
+        ;;
+    newyear)
+        C_BAR=$BLD$(bg 54 5)$(fg 226 3)
+        cols 231/7 196/1 226/3 214/3; TW=("${COLS[@]}")
+        cols 196/1 226/3 39/4 201/5 46/2; GAR=("${COLS[@]}")
+        WX=fireworks; WX_COL=("${COLS[@]}")
+        hat="▄█▄●" hmask="rrrw"
+        PROP=(" ╭──┬──╮ " " │●╭┴╮●│ " " ╰─┤●├─╯ " "  ●╰┬╯●  " "    │    " "    ┃    ")
+        PROP_MASK=(" bbbbbbb " " btbbbtb " " bbbtbbb " "  tbbbt  " "    b    " "    r    ")
+        ;;
+    jordan)
+        C_BAR=$BLD$(bg 31 6)$(fg 231 7)
+        cols 39/4 45/6 231/7 27/4 117/6; TW=("${COLS[@]}")
+        cols 231/7 39/4; GAR=("${COLS[@]}")
+        WX=fall; cols 231/7; WX_COL=("${COLS[@]}")
+        PROP=("    █    " "  ▀▀█▀▀  " "    █    " "   ✿█    " "≈~≈~█~≈~≈" "~≈~≈~≈~≈~")
+        PROP_MASK=("    y    " "  yyyyy  " "    y    " "   Gy    " "ttttytttt" "ttttttttt")
+        ;;
+    trifon)
+        C_BAR=$BLD$(bg 89 5)$(fg 231 7)
+        cols 91/5 127/5 54/5 135/5 99/5; TW=("${COLS[@]}")
+        cols 91/5 28/2 127/5 28/2; GAR=("${COLS[@]}") GAR_CH="●"
+        WX=fall; cols 231/7; WX_COL=("${COLS[@]}")
+        hat="~●~ " hmask="GpG "
+        MUG="\\_/" MUG_C=$(fg 125 1)
+        PROP=(" ~╮   ╭~ " "  ●●●●●  " "   ●●●   " "    ●    " " ▐█████▌ " " ▝▀▀▀▀▀▘ ")
+        PROP_MASK=(" gg   gg " "  ttttt  " "   ttt   " "    t    " " bbbbbbb " " bbbbbbb ")
+        ;;
+    kukeri)
+        C_BAR=$BLD$(bg 52 1)$(fg 226 3)
+        cols 226/3 250/7 214/3; TW=("${COLS[@]}")
+        cols 196/1 226/3 46/2 39/4 201/5; GAR=("${COLS[@]}") GAR_CH="▾"
+        WX=rise WX_CH="·'"; cols 214/3 202/1 226/3; WX_COL=("${COLS[@]}")
+        hat="╲▄╱ " hmask="brb "
+        PROP=(" ╲╲   ╱╱ " "  ▐▀▀▀▌  " "  ▐●▄●▌  " " ▓▓▓▓▓▓▓ " " ▓●▓●▓●▓ " "  ▓▓ ▓▓  ")
+        PROP_MASK=(" bb   bb " "  rrrrr  " "  rywyr  " " ddddddd " " dtdtdtd " "  dd dd  ")
+        ;;
+    marta)
+        C_BAR=$BLD$(bg 160 1)$(fg 231 7)
+        cols 231/7 196/1; GAR=("${COLS[@]}") GAR_CH="◆"
+        WX=birds; cols 255/7; WX_COL=("${COLS[@]}")
+        hat=" ◖◗ " hmask=" wr "
+        PROP=("╲╱╲╱╲╱╲╱╲" " │     │ " " ●     ● " "▝█▘   ▝█▘" " █     █ " "▕ ▏   ▟█▙")
+        PROP_MASK=("wrwrwrwrw" " w     r " " w     r " "www   rrr" " w     r " "w w   rrr")
+        ;;
+    flag)
+        C_BAR=$BLD$(bg 28 2)$(fg 231 7)
+        cols 231/7 46/2 196/1; GAR=("${COLS[@]}") GAR_CH="■"
+        WX=fireworks; WX_COL=("${COLS[@]}")
+        PROP=("●        " "│███████ " "│███████ " "│███████ " "│        " "┻        "
+              "●        " "│██████▀ " "│██████▀ " "│██████▀ " "│        " "┻        ")
+        PROP_MASK=("y        " "swwwwwww " "sggggggg " "srrrrrrr " "s        " "s        ")
+        ;;
+    lazar|palm)
+        C_BAR=$BLD$(bg 64 2)$(fg 231 7)
+        cols 28/2 250/7; GAR=("${COLS[@]}") GAR_CH="°"
+        WX=fall; cols 218/5 231/7; WX_COL=("${COLS[@]}")
+        PROP=(" °╲ │ ╱° " "  °╲│╱°  " "   ╲│╱   " "  ▐▀▀▀▌  " "  ▐███▌  " "   ▀▀▀   ")
+        PROP_MASK=(" sb b bs " "  sbbbs  " "   bbb   " "  BBBBB  " "  BBBBB  " "   BBB   ")
+        if [[ $1 == lazar ]]; then
+            C_BAR=$BLD$(bg 168 5)$(fg 231 7)
+            cols 205/5 226/3 231/7 213/5; TW=("${COLS[@]}") GAR=("${COLS[@]}") GAR_CH="✿"
+            hat="✿✿✿ " hmask="PyP "
+            PROP[0]=" ✿╲ │ ╱✿ " PROP[1]="  ✿╲│╱✿  "
+            PROP_MASK[0]=" tb b bt " PROP_MASK[1]="  tbbbt  "
+        fi
+        ;;
+    holyweek|sabota)
+        C_BAR=$BLD$(bg 53 5)$(fg 231 7)
+        PROP=("    ♦    " "   ▐█▌   " "   ▐█▌   " "   ▐█▌   " "   ▐█▌   " "  ▀▀▀▀▀  ")
+        PROP_MASK=("    f    " "   eee   " "   eee   " "   eee   " "   eee   " "  yyyyy  ")
+        if [[ $1 == sabota ]]; then
+            C_BAR=$BLD$(bg 17 4)$(fg 226 3)
+            GAR=("${FLAME[@]}") GAR_CH="♦"
+        fi
+        ;;
+    eggs)
+        C_BAR=$BLD$(bg 130 3)$(fg 231 7)
+        cols 196/1 226/3 39/4 46/2 201/5 208/3; TW=("${COLS[@]}")
+        PROP=("         " "         " " ●       " "  ●●●●●  " "▐▄▄▄▄▄▄▄▌" " ▝▀▀▀▀▀▘ ")
+        PROP_MASK=("         " "         " " r       " "  ttttt  " "sssssssss" " sssssss ")
+        ;;
+    petak)
+        C_BAR=$(bg 236 0)$(fg 250 7)
+        PROP=(" ♦     ♦ " " ┃     ┃ " "▄▄▄▄▄▄▄▄▄" "█▓▓▓†▓▓▓█" "▌       ▐" "▌       ▐")
+        PROP_MASK=(" f     f " " e     e " "RRRRRRRRR" "RRRRyRRRR" "b       b" "b       b")
+        ;;
+    easter)
+        C_BAR=$BLD$(bg 136 3)$(fg 231 7)
+        cols 196/1 226/3 39/4 46/2 201/5 208/3; TW=("${COLS[@]}") GAR=("${COLS[@]}") GAR_CH="●"
+        WX=birds; cols 255/7; WX_COL=("${COLS[@]}")
+        PROP=("  ╭───╮  " "  │   │  " " ●●●●●●● " "▐▓▓▓▓▓▓▓▌" " ▀▓▓▓▓▓▀ " "         ")
+        PROP_MASK=("  bbbbb  " "  b   b  " " rtttttt " "bbbbbbbbb" " bbbbbbb " "         ")
+        ;;
+    lamb)
+        C_BAR=$BLD$(bg 34 2)$(fg 231 7)
+        cols 28/2 34/2 70/2; GAR=("${COLS[@]}") GAR_CH="♣"
+        WX=fall; cols 218/5 231/7; WX_COL=("${COLS[@]}")
+        hat="✿✿✿ " hmask="PyP "
+        PROP=("         " "   ▄▄▄▄▄ " "▗▆▙█████▌" "  ▝█████▘" "   ▌▌ ▌▌ " "         ")
+        PROP_MASK=("         " "   wwwww " "dddwwwwww" "  wwwwwww" "   dd dd " "         ")
+        ;;
+    abc)
+        C_BAR=$BLD$(bg 24 4)$(fg 231 7)
+        cols 231/7 39/4 226/3; GAR=("${COLS[@]}") GAR_CH=$ABC
+        WX=fall; cols 218/5 231/7 226/3; WX_COL=("${COLS[@]}")
+        PROP=("         " "╭───┬───╮" "│ A │ A │" "│ A │ A │" "╰───┴───╯" "         ")
+        PROP_MASK=("         " "wwwwwwwww" "w L w L w" "w L w L w" "wwwwwwwww" "         ")
+        ;;
+    enyo)
+        C_BAR=$BLD$(bg 100 3)$(fg 231 7)
+        cols 226/3 231/7 213/5 141/5 208/3; TW=("${COLS[@]}")
+        cols 28/2 226/3; GAR=("${COLS[@]}") GAR_CH="✿"
+        WX=rise WX_CH="·"; cols 190/3 226/3; WX_COL=("${COLS[@]}")
+        hat="✿✿✿ " hmask="GyG "
+        PROP=("    │    " "  ╭✿─✿╮  " " ✿     ✿ " " │     │ " " ✿     ✿ " "  ╰✿─✿╯  ")
+        PROP_MASK=("    b    " "  gtgtg  " " t     t " " g     g " " t     t " "  gtgtg  ")
+        ;;
+    buditeli)
+        C_BAR=$BLD$(bg 94 3)$(fg 231 7)
+        WX=fall; cols 208/3 130/3 166/1; WX_COL=("${COLS[@]}")
+        PROP=("  ♦      " "  █      " "▐▀▀▀▀▀▀▌ " " ▐▀▀▀▀▀▀▌" "▐▀▀▀▀▀▀▌ " "         ")
+        PROP_MASK=("  f      " "  e      " "RRRRRRRR " " nnnnnnnn" "gggggggg " "         ")
+        ;;
+    *)
+        THEME="" GREETING="" ;;
+    esac
+    ((${#GAR[@]})) || GAR_CH=""
+    [[ $hat ]] && { paint "$hat" "$hmask" 0; HAT_S=$REPLY; }
+}
+
+# The holiday centrepiece, 9 wide and 6 tall, standing on the first row of
+# desks.
+draw_prop() {
+    local t=$1 r f=0
+    ((PROP_X)) || return
+    ((${#PROP[@]} > 6 && t / 4 % 2)) && f=6
+    K=0
+    for ((r = 0; r < 6; r++)); do
+        paint "${PROP[f + r]}" "${PROP_MASK[r]}" "$t"
+        put $((DESK_Y0 + 1 + r)) "$PROP_X" "" "$REPLY"
+    done
+}
+
+# What goes past the window on a holiday, and the lights strung along its
+# frame.
+draw_weather() {
+    local t=$1 x y iw=$((WIN_X1 - WIN_X0 - 1)) k=0 b p cyc c
+    case $WX in
+    fall|rise)
+        for ((x = 1; x < iw; x += 3)); do
+            y=$(( (t / 3 + x * 7 % 11) % 5 ))
+            ((y < 3)) || continue
+            [[ $WX == rise ]] && y=$((2 - y))
+            put $((4 + y)) $((WIN_X0 + x + (t / 6 + x) % 2)) "$SKY_BG${WX_COL[x / 3 % ${#WX_COL[@]}]}" "${WX_CH:x % ${#WX_CH}:1}"
+        done ;;
+    birds)
+        # two flocks of storks in a V, flapping
+        for b in 0 1; do
+            x=$((WIN_X0 + (t / 2 + b * (iw + 8) / 2) % (iw + 8) - 4))
+            if ((t / 2 % 2)); then c=v; else c=-; fi
+            for p in 0 1 2; do
+                y=$((5 + (p == 1) - (p == 2))) k=$((x - 2 * (p > 0)))
+                ((k > WIN_X0 && k < WIN_X1)) && put $y $k "$SKY_BG${WX_COL[0]}" "$c"
+            done
+        done ;;
+    fireworks)
+        for b in 0 1; do
+            p=$(((t / 2 + b * 5) % 10)) cyc=$(((t / 2 + b * 5) / 10))
+            x=$((WIN_X0 + 4 + (cyc * 17 + b * 29) % (iw - 7)))
+            c="$SKY_BG$BLD${WX_COL[(cyc + b) % ${#WX_COL[@]}]}"
+            case $p in
+                0) put 6 $x "$c" "'" ;;
+                1) put 5 $x "$c" "'" ;;
+                2) put 4 $x "$c" "*" ;;
+                3) put 4 $((x - 1)) "$c" "\\|/"; put 5 $((x - 1)) "$c" "/|\\" ;;
+                4) put 4 $((x - 2)) "$c" "* · *"; put 5 $((x - 2)) "$c" "· * ·"; put 6 $x "$c" "·" ;;
+                5) put 4 $((x - 2)) "$c" "·   ·"; put 6 $((x - 2)) "$c" "·   ·" ;;
+            esac
+        done ;;
+    esac
+    [[ $GAR_CH ]] || return
+    k=0
     for ((x = WIN_X0 + 2; x < WIN_X1 - 1; x += 3)); do
-        put 3 $x "$BLD${BULB[(k++ + t / 4) % ${#BULB[@]}]}" "•"
+        put 3 $x "$BLD${GAR[(k + t / 4) % ${#GAR[@]}]}" "${GAR_CH:k % ${#GAR_CH}:1}"
+        ((k++))
     done
 }
 
@@ -359,7 +702,7 @@ draw_title() {
     for ((i = 0; i < n; i++)); do [[ ${A_STATUS[i]} == idle ]] || ((busy++)); done
     printf -v now '%(%H:%M:%S)T' -1
     right="$now   q quit "
-    fit "▚ THE AGENT STUDIO   $n agent(s) · $busy busy · $((n - busy)) idle$XMAS_MSG" $((W - ${#right} - 3))
+    fit "▚ THE AGENT STUDIO   $n agent(s) · $busy busy · $((n - busy)) idle${GREETING:+   * $GREETING *}" $((W - ${#right} - 3))
     put 1 1 "$C_BAR" " $REPLY  $right"
 }
 
@@ -374,7 +717,7 @@ draw_window() {
             put $((4 + y)) $((WIN_X0 + 1)) "$SKY_BG$SKY_FG" "${sky:o:iw}"
         done
         put 6 $((WIN_X0 + 1)) "$SKY_BG$TOWN_FG" "${TOWN:0:iw}"
-        ((XMAS)) && draw_snow "$t"
+        [[ $THEME ]] && draw_weather "$t"
         put 7 $WIN_X0 "$C_FRAME" "$WIN_BOT"
         for ((x = 12; x < iw - 3; x += 12)); do
             for y in 4 5 6; do put $y $((WIN_X0 + x)) "$C_FRAME" "│"; done
@@ -458,11 +801,11 @@ draw_packets() {
     done
 }
 
-# bubble Y X COLOUR TEXT: the 4-wide thought bubble above a developer. At
-# Christmas the Santa hat takes that spot, so it moves right and shrinks to 3.
+# bubble Y X COLOUR TEXT: the 4-wide thought bubble above a developer. On a
+# holiday a hat may take that spot, so it moves right and shrinks to 3.
 bubble() {
     local s=$4
-    if ((XMAS)); then
+    if [[ $HAT_S ]]; then
         if [[ ${s: -1} == ' ' ]]; then s=${s:0:3}; else s=${s: -3}; fi
         put "$1" $(($2 + 21)) "$3" "$s"
     else
@@ -491,7 +834,7 @@ draw_desk() {
     put $((y + 3)) $((x + 2)) "$C_MON" "│"; put $((y + 3)) $((x + 14)) "$C_MON" "│"
     put $((y + 4)) $((x + 2)) "$C_MON" "└────┬┬─────┘"
     put $((y + 4)) $((x + 16)) "$C_DESK" "╤═╤"
-    put $((y + 4)) $((x + 20)) "$C_MUG" "[_]"
+    put $((y + 4)) $((x + 20)) "$MUG_C" "$MUG"
     rep 22 '▀'; put $((y + 5)) $((x + 1)) "$C_DESK" "$REPLY"
     put $((y + 6)) $((x + 2)) "$C_DESK" "┃"; put $((y + 6)) $((x + 21)) "$C_DESK" "┃"
     printf -v k '%2d ' $((i + 1)); put $((y + 7)) $((x + 1)) "${AGC[i % 8]}$REV" "$k"
@@ -541,9 +884,7 @@ draw_desk() {
         ;;
     esac
     put $((y + 3)) $((x + 17)) "$sc" "/ \\"
-    if ((XMAS)); then
-        put $y $((x + 17)) "$C_HAT" "▄█▄"; put $y $((x + 20)) "$C_POM" "●"
-    fi
+    [[ $HAT_S ]] && put $y $((x + 17)) "" "$HAT_S"
 }
 
 # The floor, and the studio cat pacing up and down it.
@@ -593,7 +934,7 @@ frame() {
     draw_network
     draw_board "$t"
     for ((i = 0; i < ND; i++)); do draw_desk "$i" "$t"; done
-    ((XMAS)) && draw_tree "$t"
+    draw_prop "$t"
     ((${#A_NAME[@]})) || put $((DESK_Y0 + 3)) $((DESK_X0 + 4)) "$DIM" "Nobody's in. The studio is empty."
     draw_packets "$t"
     draw_floor "$t"
@@ -611,6 +952,8 @@ print_plain() {
 }
 
 # ---------------------------------------------------------------- main ----
+
+if ((calendar)); then print_calendar; exit 0; fi
 
 if ((once)); then
     scan_agents
