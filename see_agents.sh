@@ -1,11 +1,14 @@
 #!/bin/bash
-# Animated ASCII office showing every coding agent currently running on this
-# PC: each one is a little developer at a desk, with its name, project, the
-# task it was given and what it is doing right now. In the spirit of sl/cowsay.
+# The agent studio: a live, animated picture of every coding agent running on
+# this PC. Each agent gets a desk in a little development studio (monitor of
+# scrolling code, coffee, a cable from the server rack streaming data to it),
+# and a full-width line in the team roster underneath with its project, the
+# task it was given and what it is doing right now. Drawn pipes.sh-style with
+# cursor addressing and box-drawing characters; wants a UTF-8 terminal.
 #
 # Usage: see_agents.sh [-1] [-d delay]
-#   -1        draw a single frame and exit (no animation)
-#   -d delay  seconds between animation frames (default: 0.25)
+#   -1        draw a single frame and exit (plain-text roster when piped)
+#   -d delay  seconds between animation frames (default: 0.15)
 #   q / Ctrl-C to quit
 #
 # Claude Code sessions are read from ~/.claude/sessions/<pid>.json and their
@@ -14,20 +17,22 @@
 # Needs: bash 4+, jq, Linux /proc.
 
 once=0
-delay=0.25
+delay=0.15
 while getopts "1d:h" opt; do
     case $opt in
         1) once=1 ;;
         d) delay=$OPTARG ;;
-        *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     esac
 done
 command -v jq >/dev/null || { echo "see_agents.sh: needs jq" >&2; exit 1; }
 
-CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-CELL_W=44            # width of one desk cell incl. gap
-REFRESH_EVERY=12     # re-scan agents every N frames
+# ${#s} must count characters, not bytes, for the box-drawing art to line up.
+[[ ${LC_ALL:-${LC_CTYPE:-$LANG}} == *[Uu][Tt][Ff]* ]] || export LC_ALL=C.UTF-8
+shopt -s extglob
 
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+REFRESH_EVERY=20     # re-scan agents every N frames
 # ---------------------------------------------------------------- data ----
 
 # One line of text: collapse whitespace.
@@ -81,7 +86,7 @@ scan_agents() {
         pid=$(basename "$f" .json)
         [[ $pid =~ ^[0-9]+$ && -d /proc/$pid ]] || continue
         grep -qa claude "/proc/$pid/cmdline" 2>/dev/null || continue
-        info=$(jq -r '[.sessionId, .cwd, (.name // ""), (.status // "busy")] | @tsv' "$f" 2>/dev/null) || continue
+        info=$(jq -r '[.sessionId, .cwd, (.name // ""), (if (.status // "") == "" then "busy" else .status end)] | @tsv' "$f" 2>/dev/null) || continue
         IFS=$'\t' read -r sid cwd name status <<<"$info"
         tf="$CLAUDE_DIR/projects/${cwd//[^a-zA-Z0-9]/-}/$sid.jsonl"
         [[ -f $tf ]] || tf=$(ls "$CLAUDE_DIR"/projects/*/"$sid".jsonl 2>/dev/null | head -n 1)
@@ -112,137 +117,448 @@ scan_agents() {
 }
 
 # ------------------------------------------------------------- drawing ----
+#
+# Like pipes.sh, every frame is a batch of "move cursor to (y,x), print this"
+# commands appended to OUT and written in one go. Things that move redraw the
+# whole strip they live in, so nothing has to be erased.
 
-if [[ -t 1 ]] && (( $(tput colors 2>/dev/null || echo 0) >= 8 )); then
-    RST=$(tput sgr0) BLD=$(tput bold) DIM=$(tput dim)
-    GRN=$(tput setaf 2) YEL=$(tput setaf 3) CYN=$(tput setaf 6) MAG=$(tput setaf 5) WHT=$(tput setaf 7)
-fi
+NCOL=0
+[[ -t 1 ]] && NCOL=$(tput colors 2>/dev/null || echo 0)
+# fg/bg 256-colour-index 8-colour-fallback
+fg() { ((NCOL >= 256)) && printf '\e[38;5;%dm' "$1" || { ((NCOL >= 8)) && printf '\e[3%dm' "$2"; }; }
+bg() { ((NCOL >= 256)) && printf '\e[48;5;%dm' "$1" || { ((NCOL >= 8)) && printf '\e[4%dm' "$2"; }; }
+if ((NCOL >= 8)); then RST=$'\e[0m' BLD=$'\e[1m' DIM=$'\e[2m' REV=$'\e[7m'; fi
 
-CODE_WORDS=(if for fn let ret '{' '}' '=>' '();' '&&' '[]' 'x=1' git make ok 'i++' '//' '#' 'def' 'cd' 'ls' 'jq' 'echo' 'npm' '0x1f' 'nil' 'self')
+C_TITLE=$BLD$(bg 24 4)$(fg 231 7)
+C_PIPE=$(fg 244 7)     C_FRAME=$(fg 252 7)  C_MON=$(fg 250 7)  C_SCREEN=$(bg 235 0)
+C_DESK=$(fg 137 3)     C_FLOOR=$(fg 94 3)   C_RACK=$(fg 245 7) C_CAT=$(fg 180 3)
+C_STEAM=$DIM$(fg 250 7) C_MUG=$(fg 255 7)   C_CLOCK=$(fg 230 7)
+C_PROJ=$(fg 176 5)     C_NOW=$(fg 152 6)
+C_BUSY=$(fg 82 2)      C_IDLE=$(fg 221 3)   C_ALERT=$(fg 203 1)
+LED_ON=$(fg 46 2)      LED_AMB=$(fg 214 3)  LED_OFF=$DIM$(fg 238 7)
+AGC=("$(fg 39 4)" "$(fg 205 5)" "$(fg 214 3)" "$(fg 120 2)" "$(fg 141 5)" "$(fg 51 6)" "$(fg 203 1)" "$(fg 227 3)")
+CODE_C=("$(fg 75 4)" "$(fg 176 5)" "$(fg 114 2)" "$(fg 180 3)" "$(fg 245 7)")
+SYNC_ON=$'\e[?2026h' SYNC_OFF=$'\e[?2026l'   # synchronized output, where supported
 
-# A pseudo-random line of "code" for the monitor, stable per (agent, line).
-code_line() {
-    local seed=$1 out="" w i=0
-    local indent=$(( seed % 3 * 2 ))
-    printf -v out '%*s' "$indent" ''
-    while (( ${#out} < 12 && i < 6 )); do
-        w=${CODE_WORDS[(seed * 7 + i * 13) % ${#CODE_WORDS[@]}]}
-        out+="$w "
-        ((i++))
+# Screen geometry (rows/columns, 1-based like the cursor).
+RACK_X=2             # server rack: columns RACK_X .. RACK_X+5
+CABLE_X=$((RACK_X + 2))
+CEIL_Y=2             # the cable tray along the ceiling
+DESK_X0=10 DESK_Y0=9 DESK_W=24 DESK_H=8
+
+rep() { local n=$1; ((n < 0)) && n=0; printf -v REPLY '%*s' "$n" ''; REPLY=${REPLY// /$2}; }
+
+# fit TEXT N: truncate with an ellipsis and pad to exactly N characters.
+fit() {
+    local s=$1 n=$2
+    ((n < 1)) && { REPLY=""; return; }
+    ((${#s} > n)) && s="${s:0:n-1}…"
+    rep $((n - ${#s})) ' '
+    REPLY=$s$REPLY
+}
+
+# clip TEXT SKIP KEEP: drop the first SKIP visible characters of TEXT and keep
+# the next KEEP; colour escapes inside TEXT are kept and take no room.
+clip() {
+    local s=$1 skip=$2 keep=$3 i=0 col=0 c out=""
+    while ((i < ${#s})); do
+        c=${s:i:1}
+        if [[ $c == $'\e' && ${s:i} =~ ^$'\e'\[[0-9\;?]*[a-zA-Z] ]]; then
+            out+=$BASH_REMATCH; ((i += ${#BASH_REMATCH})); continue
+        fi
+        ((col >= skip && col < skip + keep)) && out+=$c
+        ((i++, col++))
     done
-    printf '%s' "${out:0:12}"
+    REPLY=$out
 }
 
-fit() { local s=$1 n=$2; ((${#s} > n)) && s="${s:0:n-3}..."; printf '%-*s' "$n" "$s"; }
-
-# Emits the lines of one desk cell (plain text + colours) into CELL[].
-draw_cell() {
-    local i=$1 t=$2
-    local status=${A_STATUS[i]} busy=0 col
-    [[ $status != idle ]] && busy=1
-    if ((busy)); then col=$GRN; else col=$YEL; fi
-
-    local s1 s2 s3 head arms legs bubble steam1 steam2
-    if ((busy)); then
-        # scrolling code, blinking cursor on the last line
-        s1=$(code_line $((i * 31 + t / 2)))
-        s2=$(code_line $((i * 31 + t / 2 + 1)))
-        s3=$(code_line $((i * 31 + t / 2 + 2)))
-        ((t % 2)) && s3="${s3:0:10}_"
-        head="(o_o)"
-        case $((t % 4)) in
-            0) arms='--/|\  ' ;; 1) arms='_-/|\  ' ;;
-            2) arms='--/|\  ' ;; 3) arms='-_/|\  ' ;;
-        esac
-        bubble=$( ((t / 6 % 3 == 0)) && echo ' tap tap' || echo '        ')
-        case $((t % 3)) in 0) steam1=' ) ' steam2='(  ' ;; 1) steam1='(  ' steam2=' ) ' ;; *) steam1='  )' steam2=' ( ' ;; esac
-    else
-        # screensaver: a dot bouncing around the monitor
-        local x=$(( (t + i * 5) % 22 )) y=$(( (t / 2 + i) % 4 ))
-        ((x > 11)) && x=$((22 - x))
-        ((y > 2)) && y=$((4 - y))
-        s1='            ' s2='            ' s3='            '
-        local -n row="s$((y + 1))"
-        row="${row:0:x}*${row:x+1}"
-        head="(-_-)"
-        arms='  /|\  '
-        case $((t / 3 % 3)) in 0) bubble='  z     ' ;; 1) bubble='   Z    ' ;; *) bubble='    zZ  ' ;; esac
-        steam1='   ' steam2='   '
+# put Y X COLOUR TEXT: draw TEXT at row Y, column X, clipped to the screen.
+put() {
+    local y=$1 x=$2 s=$4 max skip=0 v
+    ((y < 1 || y > H || x > W)) && return
+    ((x < 1)) && skip=$((1 - x)) x=1
+    max=$((W - x + 1 - (y == H)))   # never touch the bottom-right cell: it scrolls
+    ((max < 1)) && return
+    v=$s; [[ $s == *$'\e'* ]] && v=${s//$'\e'\[*([0-9;?])[a-zA-Z]/}
+    if ((skip || ${#v} > max)); then
+        if [[ $v == "$s" ]]; then s=${s:skip:max}; else clip "$s" "$skip" "$max"; s=$REPLY; fi
     fi
-
-    # Fixed columns: monitor (19) | developer (12) | coffee (11) = 42 wide.
-    local m="${CYN}" p="${col}" d="${DIM}" r="${RST}"
-    CELL=(
-        "   .--------------.  ${d}${bubble}${r}             "
-        "   | ${m}${s1}${r} |   ${p}${head}${r}        ${d}${steam1}${r}    "
-        "   | ${m}${s2}${r} |  ${p}${arms}${r}       ${d}${steam2}${r}    "
-        "   | ${m}${s3}${r} |    ${p}/ \\${r}         c[_]   "
-        "   '------..------'    [_]                "
-        " ____[__________]_______|_______________  "
-        " |                                     |  "
-    )
-
-    local proj=${A_PROJ[i]} task=${A_TASK[i]:-?} now=${A_NOW[i]:--}
-    local tag="[${A_STATUS[i]}]"
-    local name_w=$((42 - 3 - ${#tag} - ${#A_AGE[i]}))
-    ((name_w < 8)) && name_w=8 tag="${tag:0:42 - 3 - 8 - ${#A_AGE[i]}}"
-    CELL+=(
-        " ${BLD}${col}$(fit "${A_NAME[i]}" "$name_w")${RST} ${col}${tag}${RST} ${DIM}${A_AGE[i]}${RST}"
-        " ${MAG}$(fit "$proj" 41)${RST}"
-        " ${WHT}task:${RST} $(fit "$task" 35)"
-        " ${WHT}now:${RST}  ${DIM}$(fit "$now" 35)${RST}"
-    )
+    OUT+=$'\e['"$y;${x}H$3$s$RST"
 }
 
-render() {
-    local t=$1 cols n=${#A_NAME[@]} out="" line r c i k busy=0
-    local tw
-    tw=$(stty size </dev/tty 2>/dev/null | cut -d' ' -f2)
-    tw=${tw:-${COLUMNS:-80}}
-    cols=$(( tw / CELL_W )); ((cols < 1)) && cols=1
+# put on a freshly cleared row.
+putrow() { ((${1} <= H)) && OUT+=$'\e['"$1;1H"$'\e[K'; put "$@"; }
 
-    for ((i = 0; i < n; i++)); do [[ ${A_STATUS[i]} != idle ]] && ((busy++)); done
-    out+="${BLD} THE AGENT OFFICE${RST}  ${DIM}$n agent(s), $busy busy, $((n - busy)) idle   $(date +%H:%M:%S)   q to quit${RST}"$'\e[K\n\e[K\n'
-
-    if ((n == 0)); then
-        local x=$(( t % (tw > 20 ? tw - 12 : 8) ))
-        out+=$'\e[K\n'"   Nobody is at work. The office is empty."$'\e[K\n\e[K\n'
-        out+="$(printf '%*s' "$x" '')${YEL}  @@@ ${RST}"$'\e[K\n'
-        out+="$(printf '%*s' "$x" '')${YEL} @@@@@${RST}"$'\e[K\n'
-        out+="$(printf '%*s' "$x" '')${YEL}  @@@ ${RST}"$'\e[K\n'
-        out+="$(printf '%*s' "$tw" '' | tr ' ' '_')"$'\e[K\n'
-    fi
-
-    for ((r = 0; r * cols < n; r++)); do
-        local -a rows=()
-        for ((c = 0; c < cols && r * cols + c < n; c++)); do
-            i=$((r * cols + c))
-            draw_cell "$i" "$t"
-            for k in "${!CELL[@]}"; do rows[k]+="${CELL[k]}  "; done
+# A pool of "code" lines for busy monitors: syntax-coloured bars, 11 wide.
+CODE=()
+gen_code() {
+    local s k n w out
+    for ((s = 0; s < 64; s++)); do
+        if ((s % 11 == 5)); then CODE+=("           "); continue; fi
+        w=$(((s * 5 + s / 3) % 4)); rep "$w" ' '; out=$REPLY; k=0
+        while ((w < 11)); do
+            n=$((1 + (s * 7 + k * 5) % 5)); ((w + n > 11)) && n=$((11 - w))
+            rep "$n" '━'; out+=${CODE_C[(s + k) % ${#CODE_C[@]}]}$REPLY; ((w += n, k++))
+            ((w >= 11)) && break
+            if (((s + k) % 3 == 0 && w > 5)); then rep $((11 - w)) ' '; out+=$REPLY; w=11
+            else out+=' '; ((w++)); fi
         done
-        for k in "${!rows[@]}"; do out+="${rows[k]}"$'\e[K\n'; done
-        out+=$'\e[K\n'
+        CODE+=("$out")
     done
-    printf '\e[H%s\e[J' "$out"
+}
+gen_code
+
+# The view out of the window: two rows of sky that drift past (clouds by day,
+# twinkling stars by night, in two variants A/B) over a static skyline.
+gen_sky() {
+    local w=$1 night=$2 x r c
+    local -a a=() b=()
+    RANDOM=7
+    rep "$w" ' '; a=("$REPLY" "$REPLY"); b=("$REPLY" "$REPLY")
+    if ((night)); then
+        SKY_BG=$(bg 17 4) SKY_FG=$(fg 229 7) TOWN_FG=$(fg 236 0)
+        for ((r = 0; r < 2; r++)); do
+            for ((x = 0; x < w; x++)); do
+                ((RANDOM % 9)) && continue
+                c=$(( RANDOM % 4 ))
+                a[r]=${a[r]:0:x}${STARS:c:1}${a[r]:x+1}
+                ((RANDOM % 3)) && c=$(( (c + 1) % 4 ))
+                b[r]=${b[r]:0:x}${STARS:c:1}${b[r]:x+1}
+            done
+        done
+    else
+        SKY_BG=$(bg 117 6) SKY_FG=$(fg 231 7) TOWN_FG=$(fg 67 4)
+        for ((x = RANDOM % 9; x + 11 < w; x += 14 + RANDOM % 18)); do
+            if ((RANDOM % 2)); then c=("  ▂▄▆█▆▄▂  " " ▀▀▀▀▀▀▀▀▀ ")
+            else c=(" ▄▆▄ " "▀▀▀▀▀"); fi
+            a[0]=${a[0]:0:x}${c[0]}${a[0]:x+${#c[0]}}
+            a[1]=${a[1]:0:x}${c[1]}${a[1]:x+${#c[1]}}
+        done
+        b=("${a[@]}")
+    fi
+    SKY_A=("${a[0]}${a[0]}" "${a[1]}${a[1]}") SKY_B=("${b[0]}${b[0]}" "${b[1]}${b[1]}")
+    TOWN=""
+    while ((${#TOWN} < w)); do
+        c=$((RANDOM % 9)); rep $((2 + RANDOM % 4)) "${TOWERS:c:1}"; TOWN+=$REPLY
+    done
+}
+STARS='·*+.' TOWERS=' ▂▃▄▅▆▇█▁'
+
+# Work out where everything goes for the current terminal size and team.
+layout() {
+    local hw n=${#A_NAME[@]} night hour i
+    hw=$(stty size </dev/tty 2>/dev/null)
+    H=${hw% *} W=${hw#* }
+    [[ $H =~ ^[0-9]+$ ]] || H=${LINES:-24}
+    [[ $W =~ ^[0-9]+$ ]] || W=${COLUMNS:-80}
+
+    PER_ROW=$(((W - DESK_X0) / DESK_W)); ((PER_ROW < 1)) && PER_ROW=1
+    DESK_ROWS=$(((n + PER_ROW - 1) / PER_ROW)); ((DESK_ROWS < 1)) && DESK_ROWS=1
+    # On a short terminal keep a few lines for the roster: fewer desks, and
+    # the agents without one are still listed there.
+    i=$(((H - DESK_Y0 - 2 - (n < 6 ? n : 6)) / DESK_H)); ((i < 1)) && i=1
+    ((DESK_ROWS > i)) && DESK_ROWS=$i
+    ND=$((n < DESK_ROWS * PER_ROW ? n : DESK_ROWS * PER_ROW))
+    LANE_Y=$((DESK_Y0 + DESK_ROWS * DESK_H))
+    FLOOR_Y=$((LANE_Y + 1))
+    ROSTER_Y=$((FLOOR_Y + 1))
+    DX=() DY=()
+    for ((i = 0; i < ND; i++)); do
+        DX[i]=$((DESK_X0 + i % PER_ROW * DESK_W))
+        DY[i]=$((DESK_Y0 + i / PER_ROW * DESK_H))
+    done
+
+    # Back wall, right to left: kanban board, clock, then one long window.
+    local right=$W
+    KAN_X=0 CLK_X=0 WIN_X0=12 WIN_X1=0
+    ((W >= 100)) && KAN_X=$((W - 27)) right=$((W - 29))
+    ((W >= 64)) && CLK_X=$((right - 9)) right=$((right - 11))
+    if ((right - WIN_X0 >= 12)); then
+        WIN_X1=$right
+        local iw=$((WIN_X1 - WIN_X0 - 1)) top bot x
+        rep "$iw" '─'; top=$REPLY bot=$REPLY
+        for ((x = 12; x < iw - 3; x += 12)); do
+            top=${top:0:x-1}┬${top:x}; bot=${bot:0:x-1}┴${bot:x}
+        done
+        WIN_TOP="┌$top┐" WIN_BOT="└$bot┘"
+    fi
+
+    printf -v hour '%(%H)T' -1
+    night=$((10#$hour < 7 || 10#$hour >= 19))
+    [[ $W.$night == "$SKY_KEY" ]] || { gen_sky "$W" "$night"; SKY_KEY=$W.$night; }
+}
+
+status_colour() {
+    case $1 in busy) REPLY=$C_BUSY ;; idle) REPLY=$C_IDLE ;; *) REPLY=$C_ALERT ;; esac
+}
+
+draw_title() {
+    local n=${#A_NAME[@]} busy=0 i now right
+    for ((i = 0; i < n; i++)); do [[ ${A_STATUS[i]} == idle ]] || ((busy++)); done
+    printf -v now '%(%H:%M:%S)T' -1
+    right="$now   q quit "
+    fit "▚ THE AGENT STUDIO   $n agent(s) · $busy busy · $((n - busy)) idle" $((W - ${#right} - 3))
+    put 1 1 "$C_TITLE" " $REPLY  $right"
+}
+
+draw_window() {
+    local t=$1 y o iw x sky
+    if ((WIN_X1)); then
+        iw=$((WIN_X1 - WIN_X0 - 1))
+        o=$(( (W - t / 5 % W) % W ))
+        put 3 $WIN_X0 "$C_FRAME" "$WIN_TOP"
+        for y in 0 1; do
+            if ((t / 4 % 2)); then sky=${SKY_B[y]}; else sky=${SKY_A[y]}; fi
+            put $((4 + y)) $((WIN_X0 + 1)) "$SKY_BG$SKY_FG" "${sky:o:iw}"
+        done
+        put 6 $((WIN_X0 + 1)) "$SKY_BG$TOWN_FG" "${TOWN:0:iw}"
+        put 7 $WIN_X0 "$C_FRAME" "$WIN_BOT"
+        for ((x = 12; x < iw - 3; x += 12)); do
+            for y in 4 5 6; do put $y $((WIN_X0 + x)) "$C_FRAME" "│"; done
+        done
+        for y in 4 5 6; do put $y $WIN_X0 "$C_FRAME" "│"; put $y "$WIN_X1" "$C_FRAME" "│"; done
+    fi
+}
+
+# Clock and kanban board hang on the wall in front of the cables.
+draw_board() {
+    local t=$1 y
+    if ((CLK_X)); then
+        local hm sep=":"; ((t / 4 % 2)) && sep=" "
+        printf -v hm '%(%H)T%s%(%M)T' -1 "$sep" -1
+        put 3 $CLK_X "$C_FRAME" "╭───────╮"
+        put 4 $CLK_X "$C_FRAME" "│ $BLD$C_CLOCK$hm$RST$C_FRAME │"
+        put 5 $CLK_X "$C_FRAME" "╰───────╯"
+    fi
+    if ((KAN_X)); then
+        local i col slot lbl doing=0 idle=0
+        put 3 $KAN_X "$C_FRAME" "┌─ DOING ────┬─ IDLE ─────┐"
+        for y in 4 5 6; do put $y $KAN_X "$C_FRAME" "│            │            │"; done
+        put 7 $KAN_X "$C_FRAME" "└────────────┴────────────┘"
+        for ((i = 0; i < ${#A_NAME[@]}; i++)); do
+            if [[ ${A_STATUS[i]} == idle ]]; then col=1 slot=$((idle++)); else col=0 slot=$((doing++)); fi
+            ((slot < 9)) || continue
+            printf -v lbl '%2d ' $((i + 1))
+            put $((4 + slot / 3)) $((KAN_X + 2 + col * 13 + slot % 3 * 4)) "${AGC[i % 8]}$REV" "$lbl"
+        done
+    fi
+}
+
+draw_rack() {
+    local t=$1 y k leds busy=0 i
+    for ((i = 0; i < ${#A_NAME[@]}; i++)); do [[ ${A_STATUS[i]} == busy ]] && busy=1; done
+    put 3 $RACK_X "$C_RACK" "┌─┴──┐"
+    for ((y = 4; y < LANE_Y; y++)); do
+        if (((y - 4) % 3 == 2)); then put $y $RACK_X "$C_RACK" "├────┤"; continue; fi
+        leds=""
+        for k in 0 1 2 3; do
+            case $((busy ? RANDOM % 6 : (k == 0 ? 0 : 5))) in
+                0|1) leds+="$LED_ON▪" ;; 2) leds+="$LED_AMB▪" ;; *) leds+="$LED_OFF▪" ;;
+            esac
+        done
+        put $y $RACK_X "$C_RACK" "│$leds$RST$C_RACK│"
+    done
+    put $LANE_Y $RACK_X "$C_RACK" "└┬──┬┘"
+}
+
+# Cables: along the ceiling from the rack, then down beside each desk into
+# the side of its monitor.
+draw_network() {
+    local n=$ND i y xmax
+    ((n)) || return
+    xmax=${DX[(n < PER_ROW ? n : PER_ROW) - 1]}
+    rep $((xmax - CABLE_X - 1)) '─'
+    put $CEIL_Y $CABLE_X "$C_PIPE" "┌$REPLY┐"
+    for ((i = 0; i < n - 1 && i < PER_ROW - 1; i++)); do put $CEIL_Y "${DX[i]}" "$C_PIPE" "┬"; done
+    for ((i = 0; i < n; i++)); do
+        for ((y = CEIL_Y + 1; y < DY[i] + 2; y++)); do put $y "${DX[i]}" "$C_PIPE" "│"; done
+        if ((i + PER_ROW < n)); then y='├─'; else y='└─'; fi
+        put $((DY[i] + 2)) "${DX[i]}" "$C_PIPE" "$y"
+    done
+}
+
+# Data packets riding the cable to every busy agent.
+draw_packets() {
+    local t=$1 n=$ND i p y x l1 l2 len gap=9
+    for ((i = 0; i < n; i++)); do
+        [[ ${A_STATUS[i]} == busy ]] || continue
+        l1=$((DX[i] - CABLE_X)) l2=$((DY[i] + 2 - CEIL_Y + 1)); len=$((l1 + l2 + 1))
+        for ((p = (t + i * 3) % gap; p < len; p += gap)); do
+            if ((p < l1)); then y=$CEIL_Y x=$((CABLE_X + p))
+            elif ((p < l1 + l2)); then y=$((CEIL_Y + p - l1)) x=${DX[i]}
+            else y=$((DY[i] + 2)) x=$((DX[i] + 1)); fi
+            # hidden behind the clock or the board
+            ((CLK_X && y >= 3 && y <= 5 && x >= CLK_X && x < CLK_X + 9)) && continue
+            ((KAN_X && y >= 3 && y <= 7 && x >= KAN_X && x < KAN_X + 27)) && continue
+            put $y $x "$BLD${AGC[i % 8]}" "●"
+        done
+    done
+}
+
+# One workstation, DESK_W x DESK_H, origin (y,x) at its top-left; column x
+# itself is left free for the cable coming down from the ceiling:
+#
+#   │ ┌───────────┐  ..          monitor, developer, thought bubble
+#   │ │━━ ━━ ━━   │ (o_o)
+#   └─┤ ━━━━ ━━━━ │─/|\          cable plugs into the monitor
+#     │  ━ ▌      │  / \ ~
+#     └────┬┬─────┘ ╤═╤ [_]      stool, coffee
+#    ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀      desk
+#     ┃                  ┃
+#     2  name
+draw_desk() {
+    local i=$1 t=$2 x=${DX[i]} y=${DY[i]} st=${A_STATUS[i]} sc k rv bx by
+    status_colour "$st"; sc=$REPLY
+
+    put $y $((x + 2)) "$C_MON" "┌───────────┐"
+    put $((y + 1)) $((x + 2)) "$C_MON" "│"; put $((y + 1)) $((x + 14)) "$C_MON" "│"
+    put $((y + 2)) $((x + 2)) "$C_MON" "┤"; put $((y + 2)) $((x + 14)) "$C_MON" "│"
+    put $((y + 3)) $((x + 2)) "$C_MON" "│"; put $((y + 3)) $((x + 14)) "$C_MON" "│"
+    put $((y + 4)) $((x + 2)) "$C_MON" "└────┬┬─────┘"
+    put $((y + 4)) $((x + 16)) "$C_DESK" "╤═╤"
+    put $((y + 4)) $((x + 20)) "$C_MUG" "[_]"
+    rep 22 '▀'; put $((y + 5)) $((x + 1)) "$C_DESK" "$REPLY"
+    put $((y + 6)) $((x + 2)) "$C_DESK" "┃"; put $((y + 6)) $((x + 21)) "$C_DESK" "┃"
+    printf -v k '%2d ' $((i + 1)); put $((y + 7)) $((x + 1)) "${AGC[i % 8]}$REV" "$k"
+    fit "${A_NAME[i]}" 18; put $((y + 7)) $((x + 5)) "$BLD$sc" "$REPLY"
+
+    case $st in
+    busy)
+        k=$((t / 3 + i * 13))
+        put $((y + 1)) $((x + 3)) "$C_SCREEN" "${CODE[k % 64]}"
+        put $((y + 2)) $((x + 3)) "$C_SCREEN" "${CODE[(k + 1) % 64]}"
+        put $((y + 3)) $((x + 3)) "$C_SCREEN" "${CODE[(k + 2) % 64]}"
+        rv=$(((t % 3 + 1) * 4))
+        if ((rv < 11)); then rep $((10 - rv)) ' '; put $((y + 3)) $((x + 3 + rv)) "$C_SCREEN$C_BUSY" "▌$REPLY"; fi
+        case $((t / 2 % 4)) in 0) k='    ' ;; 1) k='.   ' ;; 2) k='..  ' ;; *) k='... ' ;; esac
+        put $y $((x + 17)) "$DIM" "$k"
+        put $((y + 1)) $((x + 16)) "$sc" "(o_o)"
+        if ((t % 2)); then k='─/|\'; else k=' _|\'; fi
+        put $((y + 2)) $((x + 15)) "$sc" "$k"
+        if ((t / 2 % 2)); then k='~ '; else k=' ~'; fi
+        put $((y + 3)) $((x + 21)) "$C_STEAM" "$k"
+        ;;
+    idle)
+        bx=$(((t / 2 + i * 5) % 20)) by=$(((t / 4 + i) % 4))
+        ((bx > 10)) && bx=$((20 - bx)); ((by > 2)) && by=$((4 - by))
+        for k in 1 2 3; do put $((y + k)) $((x + 3)) "$C_SCREEN" "           "; done
+        put $((y + 1 + by)) $((x + 3 + bx)) "$C_SCREEN${AGC[i % 8]}" "●"
+        case $((t / 4 % 3)) in 0) k='z   ' ;; 1) k=' Z  ' ;; *) k='  zZ' ;; esac
+        put $y $((x + 17)) "$DIM$C_IDLE" "$k"
+        put $((y + 1)) $((x + 16)) "$sc" "(-_-)"
+        put $((y + 2)) $((x + 15)) "$sc" " /|\\"
+        put $((y + 3)) $((x + 21)) "" "  "
+        ;;
+    *)
+        # anything else (waiting on a human?): flash the status on screen
+        k=${st^^}; ((${#k} > 11)) && k=${k:0:11}
+        printf -v k '%*s%s' $(((11 - ${#k}) / 2)) '' "$k"; fit "$k" 11; k=$REPLY
+        put $((y + 1)) $((x + 3)) "$C_SCREEN" "           "
+        put $((y + 3)) $((x + 3)) "$C_SCREEN" "           "
+        if ((t / 3 % 2)); then
+            put $((y + 2)) $((x + 3)) "$C_SCREEN$BLD$C_ALERT" "$k"; put $y $((x + 17)) "$BLD$C_ALERT" "?!  "
+        else
+            put $((y + 2)) $((x + 3)) "$C_SCREEN$C_ALERT" "$k"; put $y $((x + 17)) "" "    "
+        fi
+        put $((y + 1)) $((x + 16)) "$sc" "(O_O)"
+        put $((y + 2)) $((x + 15)) "$sc" " \\|/"
+        put $((y + 3)) $((x + 21)) "" "  "
+        ;;
+    esac
+    put $((y + 3)) $((x + 17)) "$sc" "/ \\"
+}
+
+# The floor, and the studio cat pacing up and down it.
+draw_floor() {
+    local t=$1 span=$((W - 20)) p cx
+    ((span < 4)) && span=4
+    p=$((t / 2 % (2 * span)))
+    rep $((W - RACK_X - 7)) ' '; put $LANE_Y $((RACK_X + 7)) "" "$REPLY"
+    if ((p < span)); then put $LANE_Y $((10 + p)) "$C_CAT" "~(=^.^)"
+    else put $LANE_Y $((10 + 2 * span - p)) "$C_CAT" "(^.^=)~"; fi
+    rep "$W" '▀'; put $FLOOR_Y 1 "$C_FLOOR" "$REPLY"
+}
+
+# Full-width roster: who is who, and what they are up to. Three lines per
+# agent if they all fit, otherwise one line each with just the latest action.
+draw_roster() {
+    local n=${#A_NAME[@]} i y=$ROSTER_Y room per=3 shown st sc num age line rest
+    room=$((H - ROSTER_Y + 1))
+    ((room < 3 * n)) && per=1
+    shown=$((room / per)); ((shown > n)) && shown=$n
+    ((shown < n && shown > 0)) && ((shown--))  # leave a line for "+N more"
+    for ((i = 0; i < shown; i++)); do
+        st=${A_STATUS[i]} age=${A_AGE[i]}
+        status_colour "$st"; sc=$REPLY
+        printf -v num '%2d ' $((i + 1))
+        fit "${A_NAME[i]}" $(( ${#A_NAME[i]} < 32 ? ${#A_NAME[i]} : 32 )); line=$REPLY
+        rest=$((W - 2 - ${#num} - 1 - ${#line} - 2 - (${#st} + 2) - 2 - ${#age} - 2))
+        line="${AGC[i % 8]}$REV$num$RST $BLD$sc$line$RST  $sc● $st$RST  $DIM$age$RST  "
+        if ((per == 1)); then
+            fit "${A_NOW[i]:--}" "$rest"; putrow $y 2 "" "$line$C_NOW$REPLY"
+        else
+            fit "${A_PROJ[i]}" "$rest"; putrow $y 2 "" "$line$C_PROJ$REPLY"
+            fit "${A_TASK[i]:-?}" $((W - 12)); putrow $((y + 1)) 6 "" "${DIM}task$RST  $REPLY"
+            fit "${A_NOW[i]:--}" $((W - 12)); putrow $((y + 2)) 6 "" "${DIM}now $RST  $C_NOW$REPLY"
+        fi
+        ((y += per))
+    done
+    ((shown < n)) && { putrow $y 2 "$DIM" "… and $((n - shown)) more (make the terminal taller)"; ((y++)); }
+    ((y <= H)) && OUT+=$'\e['"$y;1H"$'\e[J'
+}
+
+frame() {
+    local t=$1 i
+    draw_title
+    draw_window "$t"
+    draw_rack "$t"
+    draw_network
+    draw_board "$t"
+    for ((i = 0; i < ND; i++)); do draw_desk "$i" "$t"; done
+    ((${#A_NAME[@]})) || put $((DESK_Y0 + 3)) $((DESK_X0 + 4)) "$DIM" "Nobody's in. The studio is empty."
+    draw_packets "$t"
+    draw_floor "$t"
+    draw_roster
+}
+
+# Plain text for -1 when stdout is not a terminal.
+print_plain() {
+    local i
+    ((${#A_NAME[@]})) || { echo "No agents running."; return; }
+    for ((i = 0; i < ${#A_NAME[@]}; i++)); do
+        printf '%s [%s] %s  %s\n  task: %s\n  now:  %s\n' "${A_NAME[i]}" "${A_STATUS[i]}" \
+            "${A_AGE[i]}" "${A_PROJ[i]}" "${A_TASK[i]:-?}" "${A_NOW[i]:--}"
+    done
 }
 
 # ---------------------------------------------------------------- main ----
 
 if ((once)); then
     scan_agents
-    render 0 | sed 's/\x1b\[[HJK]//g'
+    [[ -t 1 ]] || { print_plain; exit 0; }
+    layout
+    OUT=$'\e[H\e[2J'; frame 0
+    printf '%s\e[%d;1H\n' "$OUT" "$(( ROSTER_Y + 3 * ${#A_NAME[@]} < H ? ROSTER_Y + 3 * ${#A_NAME[@]} : H ))"
     exit 0
 fi
 
 cleanup() { tput cnorm; tput rmcup; stty echo 2>/dev/null; }
 trap cleanup EXIT
 trap 'exit 0' INT TERM
-tput smcup; tput civis; stty -echo 2>/dev/null; clear
+trap 'RELAYOUT=1' WINCH
+tput smcup; tput civis; stty -echo 2>/dev/null
 
-t=0
+t=0 RELAYOUT=1 SHAPE=""
 while :; do
-    ((t % REFRESH_EVERY == 0)) && scan_agents
-    render "$t"
+    if ((t % REFRESH_EVERY == 0)); then scan_agents; RELAYOUT=1; fi
+    OUT=""
+    if ((RELAYOUT)); then
+        layout; RELAYOUT=0
+        # only wipe the screen when things actually moved
+        [[ $H.$W.${#A_NAME[@]} == "$SHAPE" ]] || { OUT=$'\e[2J'; SHAPE=$H.$W.${#A_NAME[@]}; }
+    fi
+    frame "$t"
+    printf '%s' "$SYNC_ON$OUT$SYNC_OFF"
     ((t++))
     if read -rsn1 -t "$delay" key 2>/dev/null; then
         [[ $key == q || $key == Q ]] && break
