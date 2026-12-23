@@ -11,6 +11,9 @@
 #   -d delay  seconds between animation frames (default: 0.15)
 #   q / Ctrl-C to quit
 #
+# From 1 December to 6 January the studio is decorated for Christmas (snow,
+# fairy lights, a tree and Santa hats); SEE_AGENTS_XMAS=1/0 forces it on/off.
+#
 # Claude Code sessions are read from ~/.claude/sessions/<pid>.json and their
 # transcripts in ~/.claude/projects/. Other agent CLIs (codex, aider, gemini,
 # opencode, goose) are picked up from the process list with less detail.
@@ -22,7 +25,7 @@ while getopts "1d:h" opt; do
     case $opt in
         1) once=1 ;;
         d) delay=$OPTARG ;;
-        *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     esac
 done
 command -v jq >/dev/null || { echo "see_agents.sh: needs jq" >&2; exit 1; }
@@ -139,6 +142,10 @@ LED_ON=$(fg 46 2)      LED_AMB=$(fg 214 3)  LED_OFF=$DIM$(fg 238 7)
 AGC=("$(fg 39 4)" "$(fg 205 5)" "$(fg 214 3)" "$(fg 120 2)" "$(fg 141 5)" "$(fg 51 6)" "$(fg 203 1)" "$(fg 227 3)")
 CODE_C=("$(fg 75 4)" "$(fg 176 5)" "$(fg 114 2)" "$(fg 180 3)" "$(fg 245 7)")
 SYNC_ON=$'\e[?2026h' SYNC_OFF=$'\e[?2026l'   # synchronized output, where supported
+C_TITLE_XMAS=$BLD$(bg 124 1)$(fg 231 7)
+C_SNOW=$(fg 231 7)     C_TREE=$(fg 28 2)    C_TRUNK=$(fg 94 3) C_STAR=$BLD$(fg 226 3)
+C_HAT=$(fg 196 1)      C_POM=$(fg 231 7)    C_TREE_BG=$(bg 28 2)
+BULB=("$(fg 196 1)" "$(fg 226 3)" "$(fg 39 4)" "$(fg 201 5)" "$(fg 46 2)")
 
 # Screen geometry (rows/columns, 1-based like the cursor).
 RACK_X=2             # server rack: columns RACK_X .. RACK_X+5
@@ -286,6 +293,61 @@ layout() {
     printf -v hour '%(%H)T' -1
     night=$((10#$hour < 7 || 10#$hour >= 19))
     [[ $W.$night == "$SKY_KEY" ]] || { gen_sky "$W" "$night"; SKY_KEY=$W.$night; }
+
+    # Christmas: 1 December to 6 January. The tree goes in the first free desk
+    # slot, or in the gap right of the desks if it is wide enough.
+    local md
+    printf -v md '%(%m%d)T' -1
+    case ${SEE_AGENTS_XMAS:-} in
+        1) XMAS=1 ;; 0) XMAS=0 ;;
+        *) XMAS=$((10#$md >= 1201 || 10#$md <= 106)) ;;
+    esac
+    TREE_X=0 XMAS_MSG="" C_BAR=$C_TITLE
+    if ((XMAS)); then
+        C_BAR=$C_TITLE_XMAS XMAS_MSG="   * Merry Christmas! *"
+        ((10#$md >= 1231 || 10#$md <= 106)) && XMAS_MSG="   * Happy New Year! *"
+        if ((n == 0)); then TREE_X=$((DESK_X0 + 42))
+        elif ((n < PER_ROW)); then TREE_X=$((DESK_X0 + n * DESK_W + 6))
+        else TREE_X=$((DESK_X0 + PER_ROW * DESK_W + 1)); fi
+        ((TREE_X + 9 <= W)) || TREE_X=0
+    fi
+}
+
+# The Christmas tree, 9 wide and 6 tall, standing on the first row of desks.
+# 'o' marks a bauble; the baubles twinkle through the bulb colours.
+TREE=("    *    " "   ▟█▙   " "  ▟█o█▙  " " ▟o███o▙ " "▟██o█o██▙" " ▆▆ █ ▆▆ ")
+draw_tree() {
+    local t=$1 r c ch s k=0 y=$((DESK_Y0 + 1))
+    ((TREE_X)) || return
+    put $y $((TREE_X + 4)) "$C_STAR" "*"
+    for ((r = 1; r < 5; r++)); do
+        s=""
+        for ((c = 0; c < 9; c++)); do
+            ch=${TREE[r]:c:1}
+            case $ch in
+                o) s+=$C_TREE_BG$BLD${BULB[(k++ + t / 4) % ${#BULB[@]}]}"●"$RST ;;
+                ' ') s+=$RST" " ;;
+                *) s+=$RST$C_TREE$ch ;;
+            esac
+        done
+        put $((y + r)) "$TREE_X" "" "$s"
+    done
+    put $((y + 5)) $((TREE_X + 1)) "${BULB[0]}" "▆▆"
+    put $((y + 5)) $((TREE_X + 4)) "$C_TRUNK" "█"
+    put $((y + 5)) $((TREE_X + 6)) "${BULB[2]}" "▆▆"
+}
+
+# Snow falling past the window, and fairy lights strung along its frame.
+draw_snow() {
+    local t=$1 x y iw=$((WIN_X1 - WIN_X0 - 1)) k=0 flakes='*·'
+    for ((x = 1; x < iw; x += 3)); do
+        y=$(( (t / 3 + x * 7 % 11) % 5 ))
+        ((y < 3)) || continue
+        put $((4 + y)) $((WIN_X0 + x + (t / 6 + x) % 2)) "$SKY_BG$C_SNOW" "${flakes:x % 2:1}"
+    done
+    for ((x = WIN_X0 + 2; x < WIN_X1 - 1; x += 3)); do
+        put 3 $x "$BLD${BULB[(k++ + t / 4) % ${#BULB[@]}]}" "•"
+    done
 }
 
 status_colour() {
@@ -297,8 +359,8 @@ draw_title() {
     for ((i = 0; i < n; i++)); do [[ ${A_STATUS[i]} == idle ]] || ((busy++)); done
     printf -v now '%(%H:%M:%S)T' -1
     right="$now   q quit "
-    fit "▚ THE AGENT STUDIO   $n agent(s) · $busy busy · $((n - busy)) idle" $((W - ${#right} - 3))
-    put 1 1 "$C_TITLE" " $REPLY  $right"
+    fit "▚ THE AGENT STUDIO   $n agent(s) · $busy busy · $((n - busy)) idle$XMAS_MSG" $((W - ${#right} - 3))
+    put 1 1 "$C_BAR" " $REPLY  $right"
 }
 
 draw_window() {
@@ -312,6 +374,7 @@ draw_window() {
             put $((4 + y)) $((WIN_X0 + 1)) "$SKY_BG$SKY_FG" "${sky:o:iw}"
         done
         put 6 $((WIN_X0 + 1)) "$SKY_BG$TOWN_FG" "${TOWN:0:iw}"
+        ((XMAS)) && draw_snow "$t"
         put 7 $WIN_X0 "$C_FRAME" "$WIN_BOT"
         for ((x = 12; x < iw - 3; x += 12)); do
             for y in 4 5 6; do put $y $((WIN_X0 + x)) "$C_FRAME" "│"; done
@@ -395,6 +458,18 @@ draw_packets() {
     done
 }
 
+# bubble Y X COLOUR TEXT: the 4-wide thought bubble above a developer. At
+# Christmas the Santa hat takes that spot, so it moves right and shrinks to 3.
+bubble() {
+    local s=$4
+    if ((XMAS)); then
+        if [[ ${s: -1} == ' ' ]]; then s=${s:0:3}; else s=${s: -3}; fi
+        put "$1" $(($2 + 21)) "$3" "$s"
+    else
+        put "$1" $(($2 + 17)) "$3" "$s"
+    fi
+}
+
 # One workstation, DESK_W x DESK_H, origin (y,x) at its top-left; column x
 # itself is left free for the cable coming down from the ceiling:
 #
@@ -431,7 +506,7 @@ draw_desk() {
         rv=$(((t % 3 + 1) * 4))
         if ((rv < 11)); then rep $((10 - rv)) ' '; put $((y + 3)) $((x + 3 + rv)) "$C_SCREEN$C_BUSY" "▌$REPLY"; fi
         case $((t / 2 % 4)) in 0) k='    ' ;; 1) k='.   ' ;; 2) k='..  ' ;; *) k='... ' ;; esac
-        put $y $((x + 17)) "$DIM" "$k"
+        bubble $y $x "$DIM" "$k"
         put $((y + 1)) $((x + 16)) "$sc" "(o_o)"
         if ((t % 2)); then k='─/|\'; else k=' _|\'; fi
         put $((y + 2)) $((x + 15)) "$sc" "$k"
@@ -444,7 +519,7 @@ draw_desk() {
         for k in 1 2 3; do put $((y + k)) $((x + 3)) "$C_SCREEN" "           "; done
         put $((y + 1 + by)) $((x + 3 + bx)) "$C_SCREEN${AGC[i % 8]}" "●"
         case $((t / 4 % 3)) in 0) k='z   ' ;; 1) k=' Z  ' ;; *) k='  zZ' ;; esac
-        put $y $((x + 17)) "$DIM$C_IDLE" "$k"
+        bubble $y $x "$DIM$C_IDLE" "$k"
         put $((y + 1)) $((x + 16)) "$sc" "(-_-)"
         put $((y + 2)) $((x + 15)) "$sc" " /|\\"
         put $((y + 3)) $((x + 21)) "" "  "
@@ -456,9 +531,9 @@ draw_desk() {
         put $((y + 1)) $((x + 3)) "$C_SCREEN" "           "
         put $((y + 3)) $((x + 3)) "$C_SCREEN" "           "
         if ((t / 3 % 2)); then
-            put $((y + 2)) $((x + 3)) "$C_SCREEN$BLD$C_ALERT" "$k"; put $y $((x + 17)) "$BLD$C_ALERT" "?!  "
+            put $((y + 2)) $((x + 3)) "$C_SCREEN$BLD$C_ALERT" "$k"; bubble $y $x "$BLD$C_ALERT" "?!  "
         else
-            put $((y + 2)) $((x + 3)) "$C_SCREEN$C_ALERT" "$k"; put $y $((x + 17)) "" "    "
+            put $((y + 2)) $((x + 3)) "$C_SCREEN$C_ALERT" "$k"; bubble $y $x "" "    "
         fi
         put $((y + 1)) $((x + 16)) "$sc" "(O_O)"
         put $((y + 2)) $((x + 15)) "$sc" " \\|/"
@@ -466,6 +541,9 @@ draw_desk() {
         ;;
     esac
     put $((y + 3)) $((x + 17)) "$sc" "/ \\"
+    if ((XMAS)); then
+        put $y $((x + 17)) "$C_HAT" "▄█▄"; put $y $((x + 20)) "$C_POM" "●"
+    fi
 }
 
 # The floor, and the studio cat pacing up and down it.
@@ -515,6 +593,7 @@ frame() {
     draw_network
     draw_board "$t"
     for ((i = 0; i < ND; i++)); do draw_desk "$i" "$t"; done
+    ((XMAS)) && draw_tree "$t"
     ((${#A_NAME[@]})) || put $((DESK_Y0 + 3)) $((DESK_X0 + 4)) "$DIM" "Nobody's in. The studio is empty."
     draw_packets "$t"
     draw_floor "$t"
