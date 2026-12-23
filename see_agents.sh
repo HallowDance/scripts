@@ -185,6 +185,7 @@ draw_cell() {
     local proj=${A_PROJ[i]} task=${A_TASK[i]:-?} now=${A_NOW[i]:--}
     local tag="[${A_STATUS[i]}]"
     local name_w=$((42 - 3 - ${#tag} - ${#A_AGE[i]}))
+    ((name_w < 8)) && name_w=8 tag="${tag:0:42 - 3 - 8 - ${#A_AGE[i]}}"
     CELL+=(
         " ${BLD}${col}$(fit "${A_NAME[i]}" "$name_w")${RST} ${col}${tag}${RST} ${DIM}${A_AGE[i]}${RST}"
         " ${MAG}$(fit "$proj" 41)${RST}"
@@ -233,8 +234,9 @@ if ((once)); then
     exit 0
 fi
 
-cleanup() { tput cnorm; tput rmcup; stty echo 2>/dev/null; exit 0; }
-trap cleanup INT TERM EXIT
+cleanup() { tput cnorm; tput rmcup; stty echo 2>/dev/null; }
+trap cleanup EXIT
+trap 'exit 0' INT TERM
 tput smcup; tput civis; stty -echo 2>/dev/null; clear
 
 t=0
